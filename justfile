@@ -19,6 +19,17 @@ kernel-build debug="false":
     }
     let cfg_path_abs = $cfg_path | path expand
 
+    # Use sccache only when the cache directory is actually mounted.
+    let cc_flags = if ($env.SCCACHE_DIR? | default "" | path exists) {
+        [ "CC=sccache clang" ]
+    } else {
+        print -e "warning: SCCACHE_DIR not available, building without sccache"
+        []
+    }
+
+    # current rust caching is broken with linux build:
+    # CannotCache(more than one --emit)
+
     cd external/linux
 
     let build_dir = if {{ debug }} { [ (pwd) build-debug ] } else { [ (pwd) build ] } | path join
@@ -27,4 +38,4 @@ kernel-build debug="false":
         cp $cfg_path_abs ([ $build_dir ".config" ] | path join)
         make $"O=($build_dir)" -j $nproc {{ kernel_common_flags }} olddefconfig
     }
-    make $"O=($build_dir)" -j $nproc {{ kernel_common_flags }}
+    make $"O=($build_dir)" -j $nproc {{ kernel_common_flags }} ...$cc_flags

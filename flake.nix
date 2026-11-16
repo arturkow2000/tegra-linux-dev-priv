@@ -260,7 +260,11 @@
             pkgsMusl.pkgsBuildBuild.python3
             pkgsMusl.pkgsBuildBuild.b4
             # Tools
-            pkgsMusl.pkgsBuildBuild.sccache
+            (pkgsMusl.pkgsBuildBuild.sccache.overrideAttrs (old: {
+              # Kernel passes `-meabi gnu` on ARM; unpatched sccache treats `gnu`
+              # as a second input file and refuses to cache every compile.
+              patches = (old.patches or [ ]) ++ [ ./nix/sccache-meabi.patch ];
+            }))
             pkgsMusl.pkgsBuildBuild.ripgrep
             pkgsMusl.pkgsBuildBuild.just
             pkgsMusl.pkgsBuildBuild.just-lsp
