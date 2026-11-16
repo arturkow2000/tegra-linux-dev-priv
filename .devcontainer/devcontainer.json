@@ -1,0 +1,29 @@
+{
+    "name": "Tegra Linux Development",
+    "image": "tegra-linux-dev:latest",
+    "customizations": {
+        "vscode": {
+            "extensions": [
+                "rust-lang.rust-analyzer",
+                "tamasfe.even-better-toml",
+                "nefrob.vscode-just-syntax",
+                "anthropic.claude-code",
+                "thenuprojectcontributors.vscode-nushell-lang"
+            ],
+            "settings": {
+                "rust-analyzer.server.path": "rust-analyzer",
+                "rust-analyzer.cargo.configPath": null,
+                "rust-analyzer.rustfmt.overrideCommand": null
+            }
+        }
+    },
+    "runArgs": [
+        "--mount=type=volume,source=claude-tegra-linux-dev,destination=/home/vscode/.claude"
+    ],
+    "postCreateCommand": "git config core.hooksPath .githooks",
+    "containerEnv": {
+        "CLAUDE_CONFIG_DIR": "/home/vscode/.claude"
+    },
+    // Workaround for https://github.com/arturkow2000/nix-devcontainer/issues/1
+    "updateRemoteUserUID": false
+}

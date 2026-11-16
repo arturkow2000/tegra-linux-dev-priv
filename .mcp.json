@@ -1,0 +1,10 @@
+{
+    "mcpServers": {
+        "nushell": {
+            "command": "nu",
+            "args": [
+                "--mcp"
+            ]
+        }
+    }
+}
