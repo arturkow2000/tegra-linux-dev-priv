@@ -76,6 +76,8 @@
                     thumb = true;
                   };
                 };
+              # For claude-cli
+              config.allowUnfree = true;
               overlays = [
                 rust-overlay.overlays.default
                 nix-devcontainer.overlays.nix-devcontainer
@@ -258,17 +260,37 @@
             pkgsMusl.pkgsBuildBuild.bison
             pkgsMusl.pkgsBuildBuild.bc
             pkgsMusl.pkgsBuildBuild.python3
+            pkgsMusl.pkgsBuildBuild.python3Packages.ply
+            pkgsMusl.pkgsBuildBuild.python3Packages.gitpython
             pkgsMusl.pkgsBuildBuild.b4
             # Tools
-            (pkgsMusl.pkgsBuildBuild.sccache.overrideAttrs (old: {
+            (pkgsMusl.pkgsBuildBuild.sccache.overrideAttrs (old: rec {
               # Kernel passes `-meabi gnu` on ARM; unpatched sccache treats `gnu`
               # as a second input file and refuses to cache every compile.
-              patches = (old.patches or [ ]) ++ [ ./nix/sccache-meabi.patch ];
+              version = "0.20.0";
+              src = pkgsMusl.fetchFromGitHub {
+                owner = "mozilla";
+                repo = "sccache";
+                rev = "v${version}";
+                hash = "sha256-PD4BZ9V3qfcpAqn7f80KdOGIsKwJVwZcK5HlFXfcrrI=";
+              };
+              cargoHash = "sha256-aWKgnxyqwXs0m2hC+5Da8hdn93WC7ZK85vi5bQk5qB8=";
+              patches = (old.patches or [ ]) ++ [
+                (pkgsMusl.fetchurl {
+                  url = "https://patch-diff.githubusercontent.com/raw/mozilla/sccache/pull/2795.diff";
+                  hash = "sha256-IAI5cvNZldUChZslnfNjMXmYwrjtx/yr46kU1fd1Ndo=";
+                })
+              ];
+              buildInputs = (old.buildInputs or [ ]) ++ [ pkgsMusl.pkgsBuildBuild.aws-lc ];
             }))
             pkgsMusl.pkgsBuildBuild.ripgrep
             pkgsMusl.pkgsBuildBuild.just
             pkgsMusl.pkgsBuildBuild.just-lsp
             self'.packages.sashiko
+            pkgsMusl.pkgsBuildBuild.universal-ctags
+            pkgsMusl.pkgsBuildBuild.claude-code
+            # For deploying to device.
+            pkgsMusl.pkgsBuildBuild.openssh
           ]
           ++ lib.optional includeGlibc rustGlibc
           # When using clang this will be just another wrapper around same compiler.

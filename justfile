@@ -38,4 +38,16 @@ kernel-build debug="false":
         cp $cfg_path_abs ([ $build_dir ".config" ] | path join)
         make $"O=($build_dir)" -j $nproc {{ kernel_common_flags }} olddefconfig
     }
-    make $"O=($build_dir)" -j $nproc {{ kernel_common_flags }} ...$cc_flags
+    make $"O=($build_dir)" -j $nproc {{ kernel_common_flags }} ...$cc_flags all compile_commands.json
+
+## Drop the sccache wrapper so clangd sees clang as the compiler.
+#let ccdb = [ $build_dir compile_commands.json ] | path join
+#open $ccdb
+#| update command {|e| $e.command | str replace -r '^sccache ' '' }
+#| to json --indent 2
+#| save --force $ccdb
+
+# List new patches on a lore list touching given paths (default: linux-tegra, drivers/soc/tegra/pmc.c)
+[positional-arguments]
+lore-scan *args:
+    nu scripts/lore-scan.nu "$@"

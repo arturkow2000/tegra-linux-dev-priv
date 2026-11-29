@@ -8,18 +8,52 @@
                 "tamasfe.even-better-toml",
                 "nefrob.vscode-just-syntax",
                 "anthropic.claude-code",
-                "thenuprojectcontributors.vscode-nushell-lang"
+                "thenuprojectcontributors.vscode-nushell-lang",
+                "llvm-vs-code-extensions.vscode-clangd",
+                "KyleMicallefBonnici.dts-lsp",
+                "microhobby.linuxkerneldev"
             ],
             "settings": {
                 "rust-analyzer.server.path": "rust-analyzer",
                 "rust-analyzer.cargo.configPath": null,
-                "rust-analyzer.rustfmt.overrideCommand": null
+                "rust-analyzer.rustfmt.overrideCommand": null,
+                "clangd.path": "clangd",
+                "clangd.arguments": [
+                    "--query-driver=/nix/store/**/clang",
+                    "--query-driver=/nix/store/**/clang++",
+                    "--clang-tidy",
+                    "--completion-style=detailed",
+                    "--header-insertion=never",
+                    "--compile-commands-dir=external/linux/build"
+                ],
+                "kerneldev.experimental.newKconfigEngine": true,
+                "kconfig.env": {
+                    "SRCARCH": "arm"
+                },
+                "[c]": {
+                    "editor.tabSize": 8,
+                    "editor.insertSpaces": false,
+                    "editor.formatOnSave": false,
+                    "editor.formatOnSaveMode": "modifications",
+                    "files.insertFinalNewline": true,
+                    "editor.inlayHints.enabled": "offUnlessPressed"
+                },
+                "[restructuredtext]": {
+                    "editor.tabSize": 8,
+                    "editor.insertSpaces": false,
+                    "files.insertFinalNewline": true
+                },
+                "[kconfig]": {
+                    "editor.tabSize": 8,
+                    "editor.insertSpaces": false,
+                    "files.insertFinalNewline": true
+                }
             }
         }
     },
     "runArgs": [
         "--mount=type=volume,source=claude-tegra-linux-dev,destination=/home/vscode/.claude",
-        "--mount=type=bind,source=/mnt/Toshiba/linux-tegra-ccache,destination=/var/cache/sccache"
+        "--mount=type=bind,source=/media/Toshiba/linux-tegra-ccache,destination=/var/cache/sccache"
     ],
     "postCreateCommand": "git config core.hooksPath .githooks",
     "containerEnv": {
@@ -27,7 +61,11 @@
         "SCCACHE_DIR": "/var/cache/sccache",
         "SCCACHE_CACHE_SIZE": "60G",
         // Works for cargo projects, does not affect Linux build.
-        "RUSTC_WRAPPER": "sccache"
+        "RUSTC_WRAPPER": "sccache",
+        "SASHIKO_CONFIG": "${containerWorkspaceFolder}/sashiko.toml"
+    },
+    "remoteEnv": {
+        "CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}"
     },
     // Workaround for https://github.com/arturkow2000/nix-devcontainer/issues/1
     "updateRemoteUserUID": false

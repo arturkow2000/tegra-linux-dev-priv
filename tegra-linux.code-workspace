@@ -1,0 +1,12 @@
+{
+    "folders": [
+        {
+            "name": "Tools",
+            "path": "."
+        },
+        {
+            "name": "Linux",
+            "path": "external/linux"
+        },
+    ]
+}

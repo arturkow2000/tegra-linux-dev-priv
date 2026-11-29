@@ -1,0 +1,8 @@
+[ai]
+provider = "claude-cli"
+model = "claude-sonnet-5-5"
+max_input_tokens = 150000
+
+[review]
+concurrency = 1
+cheap = true
