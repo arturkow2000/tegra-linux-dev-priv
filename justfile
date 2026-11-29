@@ -47,6 +47,21 @@ kernel-build debug="false":
 #| to json --indent 2
 #| save --force $ccdb
 
+# Build the out-of-tree nvhost-compat module against the kernel build
+[arg("debug", long, value="true", help="Build against the debug kernel build")]
+nvhost-build debug="false":
+    #!/usr/bin/env nu
+    let build_dir = [ (pwd) external linux (if {{ debug }} { "build-debug" } else { "build" }) ] | path join
+    make -C external/linux $"O=($build_dir)" -j (sys cpu | length) {{ kernel_common_flags }} $"M=(pwd)/nvhost-compat" modules
+
+# Copy nvhost-compat to the device and (re)load it
+[arg("host", long, help="Device to load onto (default: $TEGRA_HOST or root@192.168.0.163)")]
+nvhost-load host="":
+    #!/usr/bin/env nu
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_HOST? | default root@192.168.0.163 }
+    scp nvhost-compat/nvhost_compat.ko $"($host):/tmp/"
+    ssh $host "rmmod nvhost_compat 2>/dev/null; insmod /tmp/nvhost_compat.ko && dmesg | tail -n 5"
+
 # List new patches on a lore list touching given paths (default: linux-tegra, drivers/soc/tegra/pmc.c)
 [positional-arguments]
 lore-scan *args:
