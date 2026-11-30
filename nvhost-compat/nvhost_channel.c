@@ -28,6 +28,12 @@
 struct nvhost_channel_dev {
 	struct miscdevice misc;
 	const struct of_device_id *engine;	/* the Tegra DRM client */
+	/*
+	 * The 2D blobs want a second syncpoint, like downstream's 2D_1. It is
+	 * allocated at the first open and kept until the module is unloaded.
+	 */
+	bool want_syncpt1;
+	struct host1x_syncpt *syncpt1;		/* under the engine's device_lock */
 };
 
 /* One per open file */
@@ -45,13 +51,13 @@ static const char *nvhost_channel_name(struct file *filp)
 }
 
 /*
- * Returns a reference to the syncpoint of the engine's Tegra DRM client.
- * gr2d and gr3d set their struct host1x_client, the first member of their
- * driver data, as the driver data, and request the syncpoint when Tegra DRM
- * binds.
+ * Returns a reference to the syncpoint of the engine's Tegra DRM client, and
+ * allocates the second syncpoint if the engine needs one. gr2d and gr3d set
+ * their struct host1x_client, the first member of their driver data, as the
+ * driver data, and request the syncpoint when Tegra DRM binds.
  */
 static struct host1x_syncpt *
-nvhost_channel_syncpt_get(const struct nvhost_channel_dev *dev)
+nvhost_channel_syncpt_get(struct nvhost_channel_dev *dev)
 {
 	struct host1x_syncpt *sp = ERR_PTR(-ENODEV);
 	struct platform_device *pdev;
@@ -69,8 +75,19 @@ nvhost_channel_syncpt_get(const struct nvhost_channel_dev *dev)
 
 	device_lock(&pdev->dev);
 	client = platform_get_drvdata(pdev);
-	if (client && client->num_syncpts && client->syncpts[0])
-		sp = host1x_syncpt_get(client->syncpts[0]);
+	if (!client || !client->num_syncpts || !client->syncpts[0])
+		goto unlock;
+
+	if (dev->want_syncpt1 && !dev->syncpt1) {
+		dev->syncpt1 = host1x_syncpt_request(client, 0);
+		if (!dev->syncpt1) {
+			sp = ERR_PTR(-EBUSY);
+			goto unlock;
+		}
+	}
+
+	sp = host1x_syncpt_get(client->syncpts[0]);
+unlock:
 	device_unlock(&pdev->dev);
 
 	put_device(&pdev->dev);
@@ -104,13 +121,25 @@ static int nvhost_channel_set_nvmap_fd(struct nvhost_channel_ctx *ctx,
 static int nvhost_channel_get_syncpoints(struct nvhost_channel_ctx *ctx,
 					 struct nvhost_get_param_args *args)
 {
+	struct host1x_syncpt *sp1 = ctx->dev->syncpt1;
 	u32 id = host1x_syncpt_id(ctx->syncpt);
+	u32 id1 = sp1 ? host1x_syncpt_id(sp1) : 0;
 
 	/* the ABI is a 32-bit mask, enough for Tegra20 and Tegra30 */
-	if (id >= 32)
+	if (id >= 32 || id1 >= 32)
 		return -EINVAL;
 
-	args->value = BIT(id);
+	/*
+	 * The blobs take the lowest bit as the first syncpoint, which must be
+	 * the client's own: host1x synchronizes its wait base for every job.
+	 */
+	if (sp1 && id1 < id) {
+		pr_warn_ratelimited("%s: syncpoint %u is below %u\n",
+				    ctx->dev->misc.name, id1, id);
+		return -EINVAL;
+	}
+
+	args->value = BIT(id) | (sp1 ? BIT(id1) : 0);
 	return 0;
 }
 
@@ -255,6 +284,7 @@ static struct nvhost_channel_dev nvhost_channels[] = {
 			.fops = &nvhost_channel_fops,
 		},
 		.engine = nvhost_gr2d_match,
+		.want_syncpt1 = true,
 	},
 	{
 		.misc = {
@@ -288,6 +318,9 @@ void nvhost_channel_exit(void)
 {
 	int i;
 
-	for (i = ARRAY_SIZE(nvhost_channels) - 1; i >= 0; i--)
+	for (i = ARRAY_SIZE(nvhost_channels) - 1; i >= 0; i--) {
 		misc_deregister(&nvhost_channels[i].misc);
+		if (nvhost_channels[i].syncpt1)
+			host1x_syncpt_put(nvhost_channels[i].syncpt1);
+	}
 }
