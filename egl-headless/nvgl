@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs a program with the L4T blobs deployed to ~/l4t: the EGL proxy, the
+# headless libnvwsi and its GBM backend in front of the NVIDIA libraries.
+# E.g. in a labwc session: just labwc --client "./nvgl ./wl-egl"
+L4T="${L4T:-$HOME/l4t}"
+export LD_LIBRARY_PATH="$L4T/egl:$L4T/wsi:$L4T/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export GBM_BACKENDS_PATH="$L4T/gbm" GBM_BACKEND=tegra
+exec "$@"

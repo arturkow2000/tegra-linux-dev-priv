@@ -7,8 +7,9 @@
  *
  * Everything is forwarded, except:
  *  - EGL_EXT_platform_base, with the GBM platform (EGL_KHR_platform_gbm,
- *    EGL_MESA_platform_gbm): the display of a gbm_device is the blob's
- *    eglGetDisplay() of it, and its windows are gbm_surfaces, both of which
+ *    EGL_MESA_platform_gbm) and the Wayland one (EGL_KHR/EXT_platform_wayland):
+ *    the display of a gbm_device or wl_display is the blob's eglGetDisplay()
+ *    of it, and its windows are gbm_surfaces or wl_egl_windows, all of which
  *    the headless libnvwsi handles. The client extensions are reported by
  *    eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS), which the blob fails.
  *  - EGL_KHR_no_config_context, emulated: a context made without a config
@@ -49,6 +50,9 @@
 #ifndef EGL_PLATFORM_GBM_KHR
 #define EGL_PLATFORM_GBM_KHR 0x31D7
 #endif
+#ifndef EGL_PLATFORM_WAYLAND_KHR
+#define EGL_PLATFORM_WAYLAND_KHR 0x31D8
+#endif
 #ifndef EGL_NO_CONFIG_KHR
 #define EGL_NO_CONFIG_KHR ((EGLConfig)0)
 #endif
@@ -66,7 +70,9 @@ static const char client_extensions[] =
 	"EGL_EXT_client_extensions "
 	"EGL_EXT_platform_base "
 	"EGL_KHR_platform_gbm "
-	"EGL_MESA_platform_gbm";
+	"EGL_MESA_platform_gbm "
+	"EGL_KHR_platform_wayland "
+	"EGL_EXT_platform_wayland";
 
 static void *real;
 static __thread EGLint proxy_error = EGL_SUCCESS;
@@ -475,11 +481,12 @@ EXPORT EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void *native,
 					   const EGLint *attribs)
 {
 	TRACE("(%#x, %p)", platform, native);
-	if (platform != EGL_PLATFORM_GBM_KHR) {
+	if (platform != EGL_PLATFORM_GBM_KHR &&
+	    platform != EGL_PLATFORM_WAYLAND_KHR) {
 		fail(EGL_BAD_PARAMETER);
 		return EGL_NO_DISPLAY;
 	}
-	/* EGL_KHR_platform_gbm defines no display attributes */
+	/* neither platform defines display attributes */
 	if (attribs && attribs[0] != EGL_NONE) {
 		fail(EGL_BAD_ATTRIBUTE);
 		return EGL_NO_DISPLAY;
@@ -488,7 +495,7 @@ EXPORT EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void *native,
 	return eglGetDisplay((EGLNativeDisplayType)native);
 }
 
-/* For the GBM platform, native_window is the gbm_surface itself. */
+/* native_window is the gbm_surface or wl_egl_window itself. */
 EXPORT EGLSurface eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy,
 						    EGLConfig config,
 						    void *native_window,

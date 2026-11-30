@@ -5,9 +5,10 @@
  * windows) and an X11 backend, which claims every native display and fails
  * without the TEGRA-EGL extension of NVIDIA's X driver. This one has no X:
  * displays are left unclaimed, as the original does when no backend wants
- * them, windows are either offscreen ones like the original Null backend's or
- * GBM surfaces of the GBM backend in gbm.c, each with a small swap chain, and
- * pixmaps are dma-bufs described by the EGL proxy (nvwsi_dmabuf.h).
+ * them, windows are offscreen ones like the original Null backend's, GBM
+ * surfaces of the GBM backend in gbm.c or Wayland windows (wayland.c), each
+ * with a small swap chain, and pixmaps are dma-bufs described by the EGL
+ * proxy (nvwsi_dmabuf.h).
  *
  * The interface was reconstructed from the original's disassembly, see
  * WSI.md.
@@ -56,7 +57,10 @@ EXPORT void NvWsiContextDestroy(struct nvwsi_context *ctx)
 EXPORT NvError NvWsiNativeDisplayRef(struct nvwsi_context *ctx, void *native)
 {
 	ctx->display_refs++;
-	TRACE("(%p, native %p) refs %d", (void *)ctx, native, ctx->display_refs);
+	if (nvwl_is_display(native))
+		ctx->wl_display = native;
+	TRACE("(%p, native %p) refs %d%s", (void *)ctx, native, ctx->display_refs,
+	      ctx->wl_display ? ", Wayland" : "");
 	return NV_SUCCESS;
 }
 
@@ -101,6 +105,8 @@ static void window_destroy(struct nvwsi_window *win)
 	int i;
 
 	TRACE("(%p)", (void *)win);
+	if (win->wl)
+		nvwl_window_destroy(win);
 	/* also once the GBM surface is gone, its buffers are still exported */
 	pthread_mutex_lock(&nvwsi_lock);
 	nvgbm_window_detach(win);
@@ -143,6 +149,16 @@ static NvError window_get_buffers(struct nvwsi_window *win, NvRmSurface *color,
 				  uint32_t *num_fences, uint8_t *b)
 {
 	struct nvwsi_buffer *buf;
+
+	/* waits for a buffer the compositor released, outside the lock */
+	if (win->wl) {
+		int back = nvwl_get_back(win);
+
+		if (back < 0)
+			return NV_INSUFFICIENT_MEMORY;
+		win->back = back;
+		win->buffers[back].has_fence = 0;
+	}
 
 	pthread_mutex_lock(&nvwsi_lock);
 	if (win->gbm) {
@@ -222,6 +238,11 @@ static NvError window_present(struct nvwsi_window *win, const NvRmFence *done,
 	if (dump)
 		window_dump(win, buf, dump);
 
+	if (win->wl) {
+		win->frame++;
+		return nvwl_present(win, buf);
+	}
+
 	pthread_mutex_lock(&nvwsi_lock);
 	if (win->gbm) {
 		/* for gbm_surface_lock_front_buffer(), in present order */
@@ -242,9 +263,8 @@ static NvError window_fn28(struct nvwsi_window *win, void *out)
 	return NV_NOT_SUPPORTED;
 }
 
-static NvError window_alloc_buffer(struct nvwsi_window *win, NvRmSurface *surf,
-				   uint32_t width, uint32_t height,
-				   uint32_t color_format)
+NvError nvwsi_alloc_buffer(struct nvwsi_window *win, NvRmSurface *surf,
+			   uint32_t width, uint32_t height, uint32_t color_format)
 {
 	NvRmDeviceHandle rm = win->ctx->rm;
 	uint32_t size, align;
@@ -272,7 +292,10 @@ static NvError window_alloc_buffer(struct nvwsi_window *win, NvRmSurface *surf,
 	return err;
 }
 
-/* Windows are offscreen ones, or GBM surfaces from our GBM backend. */
+/*
+ * Windows are offscreen ones, GBM surfaces from our GBM backend, or, for
+ * Wayland displays, wl_egl_windows.
+ */
 EXPORT NvError NvWsiWindowCreate(struct nvwsi_context *ctx, void *native,
 				 uint32_t color_format, uint8_t flag,
 				 uint32_t extra, struct nvwsi_window **out)
@@ -286,15 +309,6 @@ EXPORT NvError NvWsiWindowCreate(struct nvwsi_context *ctx, void *native,
 
 	TRACE("(%p, native %p, format %#x, flag %u, extra %#x)", (void *)ctx,
 	      native, color_format, flag, extra);
-	if (OFFSCREEN_TAG(native) != 0xc) {
-		gbm = nvgbm_surface_from_native(native);
-		if (!gbm)
-			return NV_NOT_SUPPORTED;
-		nvgbm_surface_size(gbm, &width, &height);
-	}
-	if (!width || !height)
-		return NV_NOT_SUPPORTED;
-
 	win = calloc(1, sizeof(*win));
 	if (!win)
 		return NV_INSUFFICIENT_MEMORY;
@@ -306,9 +320,27 @@ EXPORT NvError NvWsiWindowCreate(struct nvwsi_context *ctx, void *native,
 	win->fn28 = window_fn28;
 	win->ctx = ctx;
 
+	if (OFFSCREEN_TAG(native) == 0xc) {
+		;
+	} else if (ctx->wl_display) {
+		if (nvwl_window_create(win, native, &width, &height)) {
+			window_destroy(win);
+			return NV_NOT_SUPPORTED;
+		}
+	} else if ((gbm = nvgbm_surface_from_native(native))) {
+		nvgbm_surface_size(gbm, &width, &height);
+	} else {
+		free(win);
+		return NV_NOT_SUPPORTED;
+	}
+	if (!width || !height) {
+		window_destroy(win);
+		return NV_NOT_SUPPORTED;
+	}
+
 	for (i = 0; i < NUM_BUFFERS; i++) {
-		err = window_alloc_buffer(win, &win->buffers[i].surf, width,
-					  height, color_format);
+		err = nvwsi_alloc_buffer(win, &win->buffers[i].surf, width,
+					 height, color_format);
 		if (err) {
 			window_destroy(win);
 			return err;
@@ -327,7 +359,7 @@ EXPORT NvError NvWsiWindowCreate(struct nvwsi_context *ctx, void *native,
 	}
 
 	TRACE(" = %p, %ux%u pitch %u%s", (void *)win, width, height,
-	      win->buffers[0].surf.pitch, gbm ? ", GBM" : "");
+	      win->buffers[0].surf.pitch, gbm ? ", GBM" : win->wl ? ", Wayland" : "");
 	*out = win;
 	return NV_SUCCESS;
 }
@@ -357,6 +389,36 @@ static void pixmap_destroy(struct nvwsi_pixmap *pix)
 	free(pix);
 }
 
+/* Our own nvmap client, for importing and exporting. With nvwsi_lock held. */
+static int nvwsi_nvmap(void)
+{
+	static int nvmap = -1;
+
+	if (nvmap < 0)
+		nvmap = open("/dev/nvmap", O_RDWR | O_CLOEXEC);
+	return nvmap;
+}
+
+/* A dma-buf of a libnvrm handle, through our nvmap client, or -1. */
+int nvwsi_share_buffer(NvRmMemHandle mem)
+{
+	struct nvmap_create_handle ref = { .id = NvRmMemGetId(mem) }, share;
+	int nvmap, fd = -1;
+
+	pthread_mutex_lock(&nvwsi_lock);
+	nvmap = nvwsi_nvmap();
+	/* libnvrm's NvRmMemGetId() made the handle global */
+	if (nvmap >= 0 && !ioctl(nvmap, NVMAP_IOC_FROM_ID, &ref)) {
+		share = (struct nvmap_create_handle){ .handle = ref.handle };
+		if (!ioctl(nvmap, NVMAP_IOC_SHARE, &share))
+			fd = share.fd;
+		/* the dma-buf holds the memory */
+		ioctl(nvmap, NVMAP_IOC_FREE, ref.handle);
+	}
+	pthread_mutex_unlock(&nvwsi_lock);
+	return fd;
+}
+
 /*
  * A libnvrm handle of a dma-buf: imported into an nvmap client of our own,
  * which makes it global, and opened by ID in libnvrm's, like the original's
@@ -364,13 +426,12 @@ static void pixmap_destroy(struct nvwsi_pixmap *pix)
  */
 static NvError pixmap_import(int fd, NvRmMemHandle *mem)
 {
-	static int nvmap = -1;
 	struct nvmap_create_handle imp = { .fd = fd };
 	NvError err = NV_SUCCESS;
+	int nvmap;
 
 	pthread_mutex_lock(&nvwsi_lock);
-	if (nvmap < 0)
-		nvmap = open("/dev/nvmap", O_RDWR | O_CLOEXEC);
+	nvmap = nvwsi_nvmap();
 	if (nvmap < 0 || ioctl(nvmap, NVMAP_IOC_FROM_FD, &imp)) {
 		fprintf(stderr, "nvwsi: importing dma-buf %d failed: %s\n", fd,
 			strerror(errno));

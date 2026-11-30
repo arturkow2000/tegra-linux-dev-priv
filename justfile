@@ -98,14 +98,12 @@ egl-deploy host="":
             $"-DNVIDIA_LIB_DIR=($libs)")
     }
     # wl-dmabuf links against the device's own libwayland-client
-    rsync -aL --mkpath -e $rsh $"($host):/usr/lib/libwayland-client.so.0" egl-headless/build/sysroot/
+    rsync -aL --mkpath -e $rsh $"($host):/usr/lib/libwayland-client.so.0" $"($host):/usr/lib/libwayland-egl.so.1" egl-headless/build/sysroot/
     cmake --build egl-headless/build
     rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
     rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window egl-headless/build/platform egl-headless/build/dmabuf $"($host):l4t/"
     rsync -a --mkpath -e $rsh egl-headless/build/egl-proxy/libEGL.so.1 $"($host):l4t/egl/"
-    if ("egl-headless/build/wl-dmabuf" | path exists) {
-        rsync -a -e $rsh egl-headless/build/wl-dmabuf $"($host):l4t/"
-    }
+    rsync -a -e $rsh egl-headless/build/wl-dmabuf egl-headless/build/wl-egl egl-headless/nvgl $"($host):l4t/"
     rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
     rsync -a --mkpath -e $rsh egl-headless/build/gbm/tegra_gbm.so $"($host):l4t/gbm/"
 
@@ -194,7 +192,8 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
 # A bare labwc (empty config dir, so no autostart or Tambora session setup)
 # with a single client, foot by default, run in ~/l4t without the blob's
 # environment; closing it ends the session. E.g. --client "./wl-dmabuf --nvmap"
-# tests the dma-buf import. It runs in a logind
+# tests the dma-buf import, --client "./nvgl ./wl-egl" GL clients (nvgl sets
+# up the blob's environment). It runs in a logind
 # session of its own like kmscube, the main session gets the seat back after.
 # --debug enables labwc's full logging, NVEGL_DEBUG and NVWSI_DEBUG are passed
 # on if set.

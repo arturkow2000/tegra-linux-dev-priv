@@ -113,7 +113,7 @@ set(WAYLAND_CLIENT_LIBRARY "${CMAKE_BINARY_DIR}/sysroot/libwayland-client.so.0"
 find_program(WAYLAND_SCANNER wayland-scanner)
 if(NOT WAYLAND_SCANNER OR NOT EXISTS "${WAYLAND_INCLUDE_DIR}/wayland-client.h"
    OR NOT EXISTS "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml")
-    message(STATUS "wl-dmabuf skipped: no wayland-scanner, Wayland headers or protocols")
+    message(FATAL_ERROR "no wayland-scanner, Wayland headers or protocols, rebuild the dev container")
 else()
     set(protocols
         "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml"
@@ -140,4 +140,30 @@ else()
     target_link_options(wl-dmabuf PRIVATE
         "-Wl,-rpath-link,${CMAKE_BINARY_DIR}/sysroot")
     set_target_properties(wl-dmabuf PROPERTIES SKIP_BUILD_RPATH ON)
+    # wl-egl: a Wayland GLES2 client, through the EGL proxy
+    set(WAYLAND_EGL_LIBRARY "${CMAKE_BINARY_DIR}/sysroot/libwayland-egl.so.1"
+        CACHE FILEPATH "The device's libwayland-egl.so.1")
+    add_executable(wl-egl wl-egl.c
+        "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell.c"
+        "${CMAKE_CURRENT_BINARY_DIR}/xdg-shell-client.h")
+    target_include_directories(wl-egl PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}" "${WAYLAND_INCLUDE_DIR}"
+        "${KHRONOS_INCLUDE_DIR}")
+    target_compile_options(wl-egl PRIVATE -Wall -Wextra)
+    target_link_libraries(wl-egl PRIVATE
+        "${NVIDIA_LIB_DIR}/libEGL.so.1" "${NVIDIA_LIB_DIR}/libGLESv2.so.2"
+        "${WAYLAND_CLIENT_LIBRARY}" "${WAYLAND_EGL_LIBRARY}")
+    target_link_options(wl-egl PRIVATE
+        "-Wl,-rpath-link,${NVIDIA_LIB_DIR}"
+        "-Wl,-rpath-link,${CMAKE_BINARY_DIR}/sysroot")
+    set_target_properties(wl-egl PROPERTIES SKIP_BUILD_RPATH ON)
+
+    # libnvwsi's Wayland windows
+    target_sources(nvwsi PRIVATE nvwsi-null/wayland.c
+        "${CMAKE_CURRENT_BINARY_DIR}/linux-dmabuf-v1.c"
+        "${CMAKE_CURRENT_BINARY_DIR}/linux-dmabuf-v1-client.h")
+    target_include_directories(nvwsi PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}" "${WAYLAND_INCLUDE_DIR}")
+    target_link_libraries(nvwsi PRIVATE "${WAYLAND_CLIENT_LIBRARY}")
+    target_link_options(nvwsi PRIVATE "-Wl,-rpath-link,${CMAKE_BINARY_DIR}/sysroot")
 endif()

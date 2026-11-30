@@ -344,7 +344,7 @@ int main(int argc, char **argv)
 	}
 
 	/* an unsupported platform must fail */
-	if (get_platform_display(0x31D8 /* X11 */, NULL, NULL) != EGL_NO_DISPLAY ||
+	if (get_platform_display(0x31D5 /* X11 */, NULL, NULL) != EGL_NO_DISPLAY ||
 	    eglGetError() != EGL_BAD_PARAMETER) {
 		fprintf(stderr, "unsupported platform not refused\n");
 		return 1;

@@ -86,6 +86,7 @@ struct nvwsi_context {
 	void *rm;
 	int display_refs;
 	void *callbacks[4];
+	struct wl_display *wl_display;	/* the native display, if Wayland */
 };
 
 #define NUM_BUFFERS 3
@@ -99,6 +100,9 @@ enum nvwsi_buffer_state {
 
 struct nvgbm_bo;
 struct nvgbm_surface;
+struct nvwl_window;
+struct wl_buffer;
+struct wl_display;
 
 struct nvwsi_buffer {
 	NvRmSurface surf;
@@ -107,6 +111,7 @@ struct nvwsi_buffer {
 	enum nvwsi_buffer_state state;	/* GBM surfaces only */
 	unsigned int queued;		/* present order, GBM surfaces only */
 	struct nvgbm_bo *bo;		/* GBM surfaces only */
+	struct wl_buffer *wl;		/* Wayland windows only */
 };
 
 /*
@@ -129,7 +134,8 @@ struct nvwsi_window {
 	void *fn30;
 
 	struct nvwsi_context *ctx;
-	struct nvgbm_surface *gbm;	/* NULL for offscreen windows */
+	struct nvgbm_surface *gbm;	/* GBM windows only */
+	struct nvwl_window *wl;		/* Wayland windows only */
 	struct nvwsi_buffer buffers[NUM_BUFFERS];
 	unsigned int back;		/* buffer handed out for rendering */
 	unsigned int frame;
@@ -144,6 +150,10 @@ extern pthread_mutex_t nvwsi_lock;
 
 /* nvwsi.c */
 uint32_t nvwsi_drm_format(uint32_t color_format);
+NvError nvwsi_alloc_buffer(struct nvwsi_window *win, NvRmSurface *surf,
+			   uint32_t width, uint32_t height,
+			   uint32_t color_format);
+int nvwsi_share_buffer(NvRmMemHandle mem);
 
 /* gbm.c, the window functions with nvwsi_lock held */
 struct nvgbm_surface *nvgbm_surface_from_native(void *native);
@@ -151,5 +161,13 @@ void nvgbm_surface_size(struct nvgbm_surface *surf, uint32_t *width,
 			uint32_t *height);
 int nvgbm_window_attach(struct nvgbm_surface *surf, struct nvwsi_window *win);
 void nvgbm_window_detach(struct nvwsi_window *win);
+
+/* wayland.c, for windows of Wayland displays */
+int nvwl_is_display(void *native);
+NvError nvwl_window_create(struct nvwsi_window *win, void *native,
+			   uint32_t *width, uint32_t *height);
+int nvwl_get_back(struct nvwsi_window *win);
+NvError nvwl_present(struct nvwsi_window *win, struct nvwsi_buffer *buf);
+void nvwl_window_destroy(struct nvwsi_window *win);
 
 #endif

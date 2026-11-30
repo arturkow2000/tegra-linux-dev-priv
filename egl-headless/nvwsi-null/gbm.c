@@ -440,7 +440,8 @@ struct nvgbm_surface *nvgbm_surface_from_native(void *native)
 {
 	struct gbm_surface *surf = native;
 
-	if ((uintptr_t)native < 0x10000 || !surf->gbm ||
+	/* a wl_egl_window starts with its version, too small for a pointer */
+	if ((uintptr_t)native < 0x10000 || (uintptr_t)surf->gbm < 0x10000 ||
 	    surf->gbm->v0.destroy != nvgbm_device_destroy)
 		return NULL;
 	return to_surface(surf);
