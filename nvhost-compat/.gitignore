@@ -6,4 +6,4 @@
 modules.order
 Module.symvers
 test/nvmap_test
-nvhost-compat/test/scanout_test
+test/scanout_test
