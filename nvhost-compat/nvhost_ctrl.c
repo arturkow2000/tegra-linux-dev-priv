@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * /dev/nvhost-ctrl: syncpoints, module mutexes and register access for the
- * L4T blobs. Only GET_VERSION is implemented so far, the rest are stubs.
+ * L4T blobs, on top of host1x. Implemented so far: GET_VERSION and
+ * SYNCPT_READ, the rest are stubs.
  */
 
 #include <linux/fs.h>
+#include <linux/host1x.h>
 #include <linux/miscdevice.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched.h>
+#include <linux/slab.h>
 #include <linux/uaccess.h>
 
 #include "nvhost_compat.h"
@@ -14,6 +21,19 @@
 
 /* the largest argument, the ioctl numbers encode the sizes */
 #define NVHOST_CTRL_MAX_ARG_SIZE sizeof(struct nvhost_ctrl_module_regrdwr_args)
+
+/* One per open file */
+struct nvhost_ctrl_ctx {
+	struct platform_device *pdev;	/* host1x, kept resumed */
+	struct host1x *host1x;
+};
+
+static const struct of_device_id nvhost_host1x_match[] = {
+	{ .compatible = "nvidia,tegra114-host1x" },
+	{ .compatible = "nvidia,tegra30-host1x" },
+	{ .compatible = "nvidia,tegra20-host1x" },
+	{ }
+};
 
 static int nvhost_ctrl_stub(unsigned int cmd)
 {
@@ -28,9 +48,24 @@ static int nvhost_ctrl_get_version(struct nvhost_get_param_args *args)
 	return 0;
 }
 
+/* Downstream read any syncpoint from the hardware, so does this. */
+static int nvhost_ctrl_syncpt_read(struct nvhost_ctrl_ctx *ctx,
+				   struct nvhost_ctrl_syncpt_read_args *args)
+{
+	struct host1x_syncpt *sp;
+
+	sp = host1x_syncpt_get_by_id_noref(ctx->host1x, args->id);
+	if (!sp)
+		return -EINVAL;
+
+	args->value = host1x_syncpt_read(sp);
+	return 0;
+}
+
 static long nvhost_ctrl_ioctl(struct file *filp, unsigned int cmd,
 			      unsigned long arg)
 {
+	struct nvhost_ctrl_ctx *ctx = filp->private_data;
 	u8 buf[NVHOST_CTRL_MAX_ARG_SIZE];
 	void __user *uarg = (void __user *)arg;
 	int err;
@@ -44,13 +79,15 @@ static long nvhost_ctrl_ioctl(struct file *filp, unsigned int cmd,
 		return -EFAULT;
 
 	switch (cmd) {
-	case NVHOST_IOCTL_CTRL_SYNCPT_READ:
 	case NVHOST_IOCTL_CTRL_SYNCPT_INCR:
 	case NVHOST_IOCTL_CTRL_SYNCPT_WAIT:
 	case NVHOST_IOCTL_CTRL_MODULE_MUTEX:
 	case NVHOST_IOCTL_CTRL_MODULE_REGRDWR:
 	case NVHOST_IOCTL_CTRL_SYNCPT_WAITEX:
 		err = nvhost_ctrl_stub(cmd);
+		break;
+	case NVHOST_IOCTL_CTRL_SYNCPT_READ:
+		err = nvhost_ctrl_syncpt_read(ctx, (void *)buf);
 		break;
 	case NVHOST_IOCTL_CTRL_GET_VERSION:
 		err = nvhost_ctrl_get_version((void *)buf);
@@ -68,8 +105,58 @@ static long nvhost_ctrl_ioctl(struct file *filp, unsigned int cmd,
 	return err;
 }
 
+static int nvhost_ctrl_open(struct inode *inode, struct file *filp)
+{
+	struct nvhost_ctrl_ctx *ctx;
+	struct device_node *np;
+	int err = -ENODEV;
+
+	ctx = kzalloc_obj(*ctx);
+	if (!ctx)
+		return -ENOMEM;
+
+	np = of_find_matching_node(NULL, nvhost_host1x_match);
+	if (np) {
+		ctx->pdev = of_find_device_by_node(np);
+		of_node_put(np);
+	}
+	if (!ctx->pdev)
+		goto free;
+
+	/* struct host1x is host1x's driver data, set once it probed */
+	device_lock(&ctx->pdev->dev);
+	ctx->host1x = platform_get_drvdata(ctx->pdev);
+	if (ctx->host1x)
+		err = pm_runtime_resume_and_get(&ctx->pdev->dev);
+	device_unlock(&ctx->pdev->dev);
+	if (err)
+		goto put;
+
+	filp->private_data = ctx;
+	return 0;
+
+put:
+	put_device(&ctx->pdev->dev);
+free:
+	kfree(ctx);
+	return err;
+}
+
+static int nvhost_ctrl_release(struct inode *inode, struct file *filp)
+{
+	struct nvhost_ctrl_ctx *ctx = filp->private_data;
+
+	pm_runtime_put(&ctx->pdev->dev);
+	put_device(&ctx->pdev->dev);
+	kfree(ctx);
+
+	return 0;
+}
+
 static const struct file_operations nvhost_ctrl_fops = {
 	.owner = THIS_MODULE,
+	.open = nvhost_ctrl_open,
+	.release = nvhost_ctrl_release,
 	.unlocked_ioctl = nvhost_ctrl_ioctl,
 };
 
