@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * /dev/nvhost-ctrl: syncpoints, module mutexes and register access for the
- * L4T blobs, on top of host1x. Implemented so far: GET_VERSION and
- * SYNCPT_READ, the rest are stubs.
+ * L4T blobs, on top of host1x. Implemented so far: GET_VERSION, SYNCPT_READ,
+ * SYNCPT_WAIT and SYNCPT_WAITEX, the rest are stubs.
  */
 
 #include <linux/fs.h>
 #include <linux/host1x.h>
+#include <linux/jiffies.h>
 #include <linux/miscdevice.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -62,11 +63,31 @@ static int nvhost_ctrl_syncpt_read(struct nvhost_ctrl_ctx *ctx,
 	return 0;
 }
 
+/*
+ * Waits for any syncpoint, like downstream. The timeout is in ms, negative
+ * (NVHOST_NO_TIMEOUT) waits forever and 0 only checks. Returns -EAGAIN on
+ * timeout. SYNCPT_WAIT shares the layout without the value.
+ */
+static int nvhost_ctrl_syncpt_waitex(struct nvhost_ctrl_ctx *ctx,
+				     struct nvhost_ctrl_syncpt_waitex_args *args)
+{
+	struct host1x_syncpt *sp;
+	long timeout;
+
+	sp = host1x_syncpt_get_by_id_noref(ctx->host1x, args->id);
+	if (!sp)
+		return -EINVAL;
+
+	timeout = args->timeout < 0 ? -1 : msecs_to_jiffies(args->timeout);
+
+	return host1x_syncpt_wait(sp, args->thresh, timeout, &args->value);
+}
+
 static long nvhost_ctrl_ioctl(struct file *filp, unsigned int cmd,
 			      unsigned long arg)
 {
 	struct nvhost_ctrl_ctx *ctx = filp->private_data;
-	u8 buf[NVHOST_CTRL_MAX_ARG_SIZE];
+	u8 buf[NVHOST_CTRL_MAX_ARG_SIZE] = { };
 	void __user *uarg = (void __user *)arg;
 	int err;
 
@@ -80,14 +101,17 @@ static long nvhost_ctrl_ioctl(struct file *filp, unsigned int cmd,
 
 	switch (cmd) {
 	case NVHOST_IOCTL_CTRL_SYNCPT_INCR:
-	case NVHOST_IOCTL_CTRL_SYNCPT_WAIT:
 	case NVHOST_IOCTL_CTRL_MODULE_MUTEX:
 	case NVHOST_IOCTL_CTRL_MODULE_REGRDWR:
-	case NVHOST_IOCTL_CTRL_SYNCPT_WAITEX:
 		err = nvhost_ctrl_stub(cmd);
 		break;
 	case NVHOST_IOCTL_CTRL_SYNCPT_READ:
 		err = nvhost_ctrl_syncpt_read(ctx, (void *)buf);
+		break;
+	case NVHOST_IOCTL_CTRL_SYNCPT_WAIT:
+	case NVHOST_IOCTL_CTRL_SYNCPT_WAITEX:
+		/* buf is large enough and zeroed past what WAIT copied in */
+		err = nvhost_ctrl_syncpt_waitex(ctx, (void *)buf);
 		break;
 	case NVHOST_IOCTL_CTRL_GET_VERSION:
 		err = nvhost_ctrl_get_version((void *)buf);
