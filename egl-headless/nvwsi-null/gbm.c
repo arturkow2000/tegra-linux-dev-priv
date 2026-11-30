@@ -13,8 +13,8 @@
  * (present), locked by the user once rendered (lock_front_buffer) and back to
  * free (release_buffer).
  *
- * Only surfaces are supported so far, plain buffer objects aren't. Not
- * thread safe.
+ * Only surfaces are supported so far, plain buffer objects aren't. Buffer
+ * states and the links between surfaces and windows are under nvwsi_lock.
  */
 
 #include <errno.h>
@@ -250,10 +250,13 @@ static struct gbm_surface *nvgbm_surface_create(struct gbm_device *gbm,
 /* The oldest presented buffer, once rendering into it finished. */
 static struct gbm_bo *nvgbm_surface_lock_front_buffer(struct gbm_surface *gbm_surf)
 {
-	struct nvwsi_window *win = to_surface(gbm_surf)->win;
 	struct nvwsi_buffer *front = NULL;
+	struct nvwsi_window *win;
+	NvRmDeviceHandle rm;
 	int i;
 
+	pthread_mutex_lock(&nvwsi_lock);
+	win = to_surface(gbm_surf)->win;
 	for (i = 0; win && i < NUM_BUFFERS; i++) {
 		struct nvwsi_buffer *buf = &win->buffers[i];
 
@@ -262,16 +265,19 @@ static struct gbm_bo *nvgbm_surface_lock_front_buffer(struct gbm_surface *gbm_su
 			front = buf;
 	}
 	if (!front) {
+		pthread_mutex_unlock(&nvwsi_lock);
 		TRACE("(%p) nothing presented", (void *)gbm_surf);
 		errno = EBUSY;
 		return NULL;
 	}
+	/* the user's from here, the wait doesn't need the lock */
+	front->state = BUFFER_LOCKED;
+	rm = win->ctx->rm;
+	pthread_mutex_unlock(&nvwsi_lock);
 
-	if (front->has_fence &&
-	    NvRmFenceWait(win->ctx->rm, &front->fence, 0xffffffff))
+	if (front->has_fence && NvRmFenceWait(rm, &front->fence, 0xffffffff))
 		fprintf(stderr, "nvwsi: waiting for frame %u failed\n",
 			front->queued);
-	front->state = BUFFER_LOCKED;
 	TRACE("(%p) = %p, frame %u", (void *)gbm_surf, (void *)front->bo,
 	      front->queued);
 	return &front->bo->base;
@@ -283,21 +289,24 @@ static void nvgbm_surface_release_buffer(struct gbm_surface *surf,
 	struct nvgbm_bo *bo = to_bo(gbm_bo);
 
 	TRACE("(%p, %p)", (void *)surf, (void *)gbm_bo);
+	pthread_mutex_lock(&nvwsi_lock);
 	if (bo->buf->state == BUFFER_LOCKED)
 		bo->buf->state = BUFFER_FREE;
+	pthread_mutex_unlock(&nvwsi_lock);
 }
 
 static int nvgbm_surface_has_free_buffers(struct gbm_surface *surf)
 {
-	struct nvwsi_window *win = to_surface(surf)->win;
-	int i;
+	struct nvwsi_window *win;
+	int i, ret = 0;
 
-	if (!win)
-		return 1;
-	for (i = 0; i < NUM_BUFFERS; i++)
+	pthread_mutex_lock(&nvwsi_lock);
+	win = to_surface(surf)->win;
+	for (i = 0; win && i < NUM_BUFFERS; i++)
 		if (win->buffers[i].state == BUFFER_FREE)
-			return 1;
-	return 0;
+			ret = 1;
+	pthread_mutex_unlock(&nvwsi_lock);
+	return win ? ret : 1;
 }
 
 /* The window stays usable for EGL, as an offscreen one. */
@@ -306,8 +315,10 @@ static void nvgbm_surface_destroy(struct gbm_surface *gbm_surf)
 	struct nvgbm_surface *surf = to_surface(gbm_surf);
 
 	TRACE("(%p)", (void *)gbm_surf);
+	pthread_mutex_lock(&nvwsi_lock);
 	if (surf->win)
 		surf->win->gbm = NULL;
+	pthread_mutex_unlock(&nvwsi_lock);
 	free(surf);
 }
 

@@ -13,9 +13,14 @@
  * WSI.md.
  */
 
+/* PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP */
+#define _GNU_SOURCE
+
 #include <string.h>
 
 #include "nvwsi.h"
+
+pthread_mutex_t nvwsi_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
 struct nvwsi_display_caps {
 	uint32_t a;
@@ -91,7 +96,9 @@ static void window_destroy(struct nvwsi_window *win)
 
 	TRACE("(%p)", (void *)win);
 	/* also once the GBM surface is gone, its buffers are still exported */
+	pthread_mutex_lock(&nvwsi_lock);
 	nvgbm_window_detach(win);
+	pthread_mutex_unlock(&nvwsi_lock);
 	for (i = 0; i < NUM_BUFFERS; i++)
 		if (win->buffers[i].surf.mem)
 			NvRmMemHandleFree(win->buffers[i].surf.mem);
@@ -131,10 +138,12 @@ static NvError window_get_buffers(struct nvwsi_window *win, NvRmSurface *color,
 {
 	struct nvwsi_buffer *buf;
 
+	pthread_mutex_lock(&nvwsi_lock);
 	if (win->gbm) {
 		int back = window_gbm_back(win);
 
 		if (back < 0) {
+			pthread_mutex_unlock(&nvwsi_lock);
 			TRACE("(%p) no free buffer", (void *)win);
 			return NV_INSUFFICIENT_MEMORY;
 		}
@@ -142,6 +151,7 @@ static NvError window_get_buffers(struct nvwsi_window *win, NvRmSurface *color,
 		win->buffers[back].has_fence = 0;
 	}
 	buf = &win->buffers[win->back];
+	pthread_mutex_unlock(&nvwsi_lock);
 
 	TRACE("(%p, a %u) buffer %u", (void *)win, a, win->back);
 	*color = buf->surf;
@@ -202,9 +212,11 @@ static NvError window_present(struct nvwsi_window *win, const NvRmFence *done,
 	buf->has_fence = done && done->syncpt_id != NV_RM_INVALID_SYNCPT;
 	if (buf->has_fence)
 		buf->fence = *done;
+	/* the buffer is still ours, the GBM user only sees it once queued */
 	if (dump)
 		window_dump(win, buf, dump);
 
+	pthread_mutex_lock(&nvwsi_lock);
 	if (win->gbm) {
 		/* for gbm_surface_lock_front_buffer(), in present order */
 		buf->state = BUFFER_QUEUED;
@@ -213,6 +225,7 @@ static NvError window_present(struct nvwsi_window *win, const NvRmFence *done,
 		win->back = (win->back + 1) % NUM_BUFFERS;
 	}
 	win->frame++;
+	pthread_mutex_unlock(&nvwsi_lock);
 	return NV_SUCCESS;
 }
 
@@ -297,9 +310,14 @@ EXPORT NvError NvWsiWindowCreate(struct nvwsi_context *ctx, void *native,
 	}
 
 	/* shares the buffers with the GBM user */
-	if (gbm && nvgbm_window_attach(gbm, win)) {
-		window_destroy(win);
-		return NV_INSUFFICIENT_MEMORY;
+	if (gbm) {
+		pthread_mutex_lock(&nvwsi_lock);
+		err = nvgbm_window_attach(gbm, win) ? NV_INSUFFICIENT_MEMORY : 0;
+		pthread_mutex_unlock(&nvwsi_lock);
+		if (err) {
+			window_destroy(win);
+			return err;
+		}
 	}
 
 	TRACE(" = %p, %ux%u pitch %u%s", (void *)win, width, height,

@@ -6,6 +6,7 @@
 #ifndef NVWSI_H
 #define NVWSI_H
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -134,10 +135,17 @@ struct nvwsi_window {
 	unsigned int frame;
 };
 
+/*
+ * Protects the buffer states of windows and the links between GBM surfaces
+ * and windows, used by EGL and by GBM users, maybe from different threads.
+ * Recursive, as GBM user data destructors run under it.
+ */
+extern pthread_mutex_t nvwsi_lock;
+
 /* nvwsi.c */
 uint32_t nvwsi_drm_format(uint32_t color_format);
 
-/* gbm.c */
+/* gbm.c, the window functions with nvwsi_lock held */
 struct nvgbm_surface *nvgbm_surface_from_native(void *native);
 void nvgbm_surface_size(struct nvgbm_surface *surf, uint32_t *width,
 			uint32_t *height);
