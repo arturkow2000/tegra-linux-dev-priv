@@ -1,0 +1,820 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * /dev/nvmap: memory handles for the L4T blobs.
+ *
+ * Every handle is backed by a single dma_alloc_wc() buffer, whatever heap is
+ * requested, so it is physically contiguous (CMA) and its DMA address is what
+ * the blobs expect from a pin on Tegra20. Requested cache attributes are
+ * ignored: the kernel and userspace mappings are always write-combined, which
+ * keeps the CPU and the engines coherent without cache maintenance.
+ *
+ * Handle values are global IDs (downstream used kernel pointers), so the value
+ * returned by NVMAP_IOC_GET_ID is the handle itself, like downstream.
+ */
+
+#include <linux/dma-mapping.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/overflow.h>
+#include <linux/sched.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/xarray.h>
+
+#include "nvhost_compat.h"
+#include "nvmap_abi.h"
+
+struct nvmap_client;
+
+struct nvmap_handle {
+	struct kref kref;
+	u32 id;
+	size_t size;			/* page aligned */
+	u32 orig_size;			/* as requested */
+	struct mutex lock;		/* serializes allocation */
+	void *vaddr;			/* NULL until allocated */
+	dma_addr_t iova;
+	u32 heap;
+	atomic_t pins;
+	bool global;			/* may be duplicated by anyone */
+	struct nvmap_client *owner;	/* only compared, never dereferenced */
+};
+
+/* A client's reference to a handle, counting duplicates and pins */
+struct nvmap_ref {
+	struct nvmap_handle *h;
+	unsigned int dupes;
+	unsigned int pins;
+};
+
+/* One per open file */
+struct nvmap_client {
+	struct mutex lock;		/* protects refs */
+	struct xarray refs;		/* handle id -> struct nvmap_ref */
+};
+
+/* VMA from mmap() on /dev/nvmap, bound to a handle by NVMAP_IOC_MMAP */
+struct nvmap_vma {
+	refcount_t count;		/* shared by VMAs split from it */
+	struct nvmap_handle *h;
+};
+
+static DEFINE_XARRAY_ALLOC1(nvmap_handles);
+static const struct vm_operations_struct nvmap_vm_ops;
+static struct miscdevice nvmap_misc;
+
+/* The ABI carries 32-bit user pointers. */
+static void __user *nvmap_uptr(u32 ptr)
+{
+	return (void __user *)(uintptr_t)ptr;
+}
+
+static struct device *nvmap_dev(void)
+{
+	return nvmap_misc.this_device;
+}
+
+/*
+ * Allocation state is written once under h->lock and read without it. The
+ * acquire pairs with the release in nvmap_ioctl_alloc(), so that iova and heap
+ * are visible once vaddr is.
+ */
+static void *nvmap_vaddr(struct nvmap_handle *h)
+{
+	return smp_load_acquire(&h->vaddr);
+}
+
+static void nvmap_handle_release(struct kref *kref)
+{
+	struct nvmap_handle *h = container_of(kref, struct nvmap_handle, kref);
+
+	xa_erase(&nvmap_handles, h->id);
+	if (h->vaddr)
+		dma_free_wc(nvmap_dev(), h->size, h->vaddr, h->iova);
+	kfree(h);
+}
+
+static void nvmap_handle_put(struct nvmap_handle *h)
+{
+	kref_put(&h->kref, nvmap_handle_release);
+}
+
+/* Returns a new reference to a handle the client holds a reference to. */
+static struct nvmap_handle *nvmap_client_handle(struct nvmap_client *c, u32 id)
+{
+	struct nvmap_handle *h = NULL;
+	struct nvmap_ref *ref;
+
+	mutex_lock(&c->lock);
+	ref = xa_load(&c->refs, id);
+	if (ref) {
+		h = ref->h;
+		kref_get(&h->kref);
+	}
+	mutex_unlock(&c->lock);
+
+	return h;
+}
+
+/* Adds a reference to the client, consuming the caller's handle reference. */
+static int nvmap_add_ref(struct nvmap_client *c, struct nvmap_handle *h)
+{
+	struct nvmap_ref *ref;
+	int err = 0;
+
+	mutex_lock(&c->lock);
+	ref = xa_load(&c->refs, h->id);
+	if (ref) {
+		ref->dupes++;
+		nvmap_handle_put(h);
+		goto out;
+	}
+
+	ref = kzalloc_obj(*ref);
+	if (!ref) {
+		err = -ENOMEM;
+		goto out;
+	}
+	ref->h = h;
+	ref->dupes = 1;
+	err = xa_insert(&c->refs, h->id, ref, GFP_KERNEL);
+	if (err)
+		kfree(ref);
+out:
+	mutex_unlock(&c->lock);
+	return err;
+}
+
+/* Drops a reference removed from the client's refs, called unlocked. */
+static void nvmap_drop_ref(struct nvmap_client *c, struct nvmap_ref *ref)
+{
+	struct nvmap_handle *h = ref->h;
+
+	if (ref->pins) {
+		pr_warn_ratelimited("nvmap: %s frees handle %u with %u pins\n",
+				    current->comm, h->id, ref->pins);
+		atomic_sub(ref->pins, &h->pins);
+	}
+	if (READ_ONCE(h->owner) == c)
+		WRITE_ONCE(h->owner, NULL);
+
+	nvmap_handle_put(h);
+	kfree(ref);
+}
+
+static void nvmap_free_id(struct nvmap_client *c, u32 id)
+{
+	struct nvmap_ref *ref;
+
+	mutex_lock(&c->lock);
+	ref = xa_load(&c->refs, id);
+	if (!ref || --ref->dupes) {
+		mutex_unlock(&c->lock);
+		return;
+	}
+	xa_erase(&c->refs, id);
+	mutex_unlock(&c->lock);
+
+	nvmap_drop_ref(c, ref);
+}
+
+static int nvmap_ioctl_create(struct nvmap_client *c, void __user *uarg)
+{
+	struct nvmap_create_handle op;
+	struct nvmap_handle *h;
+	size_t size;
+	int err;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	size = PAGE_ALIGN((size_t)op.size);
+	if (!size)
+		return -EINVAL;
+
+	h = kzalloc_obj(*h);
+	if (!h)
+		return -ENOMEM;
+
+	kref_init(&h->kref);
+	mutex_init(&h->lock);
+	atomic_set(&h->pins, 0);
+	h->size = size;
+	h->orig_size = op.size;
+	h->owner = c;
+
+	err = xa_alloc(&nvmap_handles, &h->id, h, xa_limit_32b, GFP_KERNEL);
+	if (err) {
+		kfree(h);
+		return err;
+	}
+
+	op.handle = h->id;
+	err = nvmap_add_ref(c, h);
+	if (err) {
+		nvmap_handle_put(h);
+		return err;
+	}
+
+	if (copy_to_user(uarg, &op, sizeof(op))) {
+		nvmap_free_id(c, op.handle);
+		return -EFAULT;
+	}
+
+	return 0;
+}
+
+static int nvmap_ioctl_from_id(struct nvmap_client *c, void __user *uarg)
+{
+	struct nvmap_create_handle op;
+	struct nvmap_handle *h;
+	int err;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	xa_lock(&nvmap_handles);
+	h = xa_load(&nvmap_handles, op.id);
+	if (h && !kref_get_unless_zero(&h->kref))
+		h = NULL;
+	xa_unlock(&nvmap_handles);
+	if (!h)
+		return -EPERM;
+
+	if (!h->global && READ_ONCE(h->owner) != c) {
+		nvmap_handle_put(h);
+		return -EPERM;
+	}
+	if (!nvmap_vaddr(h)) {
+		nvmap_handle_put(h);
+		return -EINVAL;
+	}
+
+	op.handle = h->id;
+	err = nvmap_add_ref(c, h);
+	if (err) {
+		nvmap_handle_put(h);
+		return err;
+	}
+
+	if (copy_to_user(uarg, &op, sizeof(op))) {
+		nvmap_free_id(c, op.handle);
+		return -EFAULT;
+	}
+
+	return 0;
+}
+
+static int nvmap_ioctl_get_id(struct nvmap_client *c, void __user *uarg)
+{
+	struct nvmap_create_handle op;
+	struct nvmap_ref *ref;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	mutex_lock(&c->lock);
+	ref = xa_load(&c->refs, op.handle);
+	if (!ref) {
+		mutex_unlock(&c->lock);
+		return -EPERM;
+	}
+	/* like downstream, only the owner publishing the ID makes it global */
+	if (READ_ONCE(ref->h->owner) == c)
+		ref->h->global = true;
+	op.id = ref->h->id;
+	mutex_unlock(&c->lock);
+
+	return copy_to_user(uarg, &op, sizeof(op)) ? -EFAULT : 0;
+}
+
+/* Heaps a handle can be reported to come from, in order of preference. */
+static const u32 nvmap_heaps[] = {
+	NVMAP_HEAP_CARVEOUT_GENERIC,
+	NVMAP_HEAP_IOVMM,
+	NVMAP_HEAP_SYSMEM,
+};
+
+static int nvmap_ioctl_alloc(struct nvmap_client *c, void __user *uarg)
+{
+	struct nvmap_alloc_handle op;
+	struct nvmap_handle *h;
+	dma_addr_t iova;
+	void *vaddr;
+	u32 heap = 0;
+	unsigned int i;
+	int err = 0;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	if (!op.heap_mask || (op.align & (op.align - 1)))
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(nvmap_heaps) && !heap; i++)
+		heap = op.heap_mask & nvmap_heaps[i];
+	/* the IRAM and VPR carveouts aren't provided */
+	if (!heap)
+		return -ENOMEM;
+
+	h = nvmap_client_handle(c, op.handle);
+	if (!h)
+		return -EINVAL;
+
+	mutex_lock(&h->lock);
+	if (h->vaddr)
+		goto out;
+
+	vaddr = dma_alloc_wc(nvmap_dev(), h->size, &iova,
+			     GFP_KERNEL | __GFP_NOWARN);
+	if (!vaddr) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	/* CMA aligns to the allocation order, which covers sane alignments */
+	if (iova & (max_t(u32, op.align, PAGE_SIZE) - 1)) {
+		dma_free_wc(nvmap_dev(), h->size, vaddr, iova);
+		err = -ENOMEM;
+		goto out;
+	}
+
+	h->iova = iova;
+	h->heap = heap;
+	/* publish iova and heap before vaddr, see nvmap_vaddr() */
+	smp_store_release(&h->vaddr, vaddr);
+out:
+	mutex_unlock(&h->lock);
+	nvmap_handle_put(h);
+	return err;
+}
+
+static int nvmap_ioctl_mmap(struct nvmap_client *c, void __user *uarg)
+{
+	struct nvmap_map_caller op;
+	struct vm_area_struct *vma;
+	struct nvmap_handle *h;
+	struct nvmap_vma *priv;
+	void *vaddr;
+	int err = 0;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	h = nvmap_client_handle(c, op.handle);
+	if (!h)
+		return -EPERM;
+
+	/* L4T rejects unallocated handles first */
+	vaddr = nvmap_vaddr(h);
+	if (!vaddr) {
+		err = -EFAULT;
+		goto put;
+	}
+
+	if (op.offset & ~PAGE_MASK) {
+		err = -EFAULT;
+		goto put;
+	}
+	if (op.offset > h->size || op.length > h->size - op.offset) {
+		err = -EADDRNOTAVAIL;
+		goto put;
+	}
+
+	mmap_write_lock(current->mm);
+
+	vma = vma_lookup(current->mm, op.addr);
+	if (!vma || vma->vm_ops != &nvmap_vm_ops || vma->vm_start != op.addr ||
+	    vma->vm_end - vma->vm_start != op.length) {
+		err = -EPERM;
+		goto unlock;
+	}
+
+	priv = vma->vm_private_data;
+	if (priv->h) {
+		if (priv->h != h)
+			err = -EADDRNOTAVAIL;
+		goto unlock;
+	}
+
+	err = dma_mmap_wc(nvmap_dev(), vma, vaddr + op.offset,
+			  h->iova + op.offset, h->size - op.offset);
+	if (!err) {
+		/* the mapping keeps the handle alive */
+		priv->h = h;
+		h = NULL;
+	}
+unlock:
+	mmap_write_unlock(current->mm);
+put:
+	if (h)
+		nvmap_handle_put(h);
+	return err;
+}
+
+static int nvmap_ioctl_rw(struct nvmap_client *c, bool is_read,
+			  void __user *uarg)
+{
+	struct nvmap_rw_handle __user *urw = uarg;
+	struct nvmap_rw_handle op;
+	struct nvmap_handle *h;
+	size_t elem, count, end, copied = 0;
+	char __user *user;
+	void *vaddr;
+	size_t i;
+	int err = 0;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	if (!op.handle || !op.addr || !op.count || !op.elem_size)
+		return -EINVAL;
+
+	elem = op.elem_size;
+	count = op.count;
+	/* the last element must end within the handle */
+	if (check_mul_overflow((size_t)op.hmem_stride, count - 1, &end) ||
+	    check_add_overflow(end, (size_t)op.offset, &end) ||
+	    check_add_overflow(end, elem, &end))
+		return -EINVAL;
+
+	h = nvmap_client_handle(c, op.handle);
+	if (!h)
+		return -EPERM;
+
+	vaddr = nvmap_vaddr(h);
+	if (!vaddr || end > h->size) {
+		err = -EINVAL;
+		goto put;
+	}
+
+	/* contiguous on both sides: one copy */
+	if (op.hmem_stride == elem && op.user_stride == elem) {
+		elem *= count;
+		count = 1;
+	}
+
+	user = nvmap_uptr(op.addr);
+	for (i = 0; i < count; i++) {
+		void *hmem = vaddr + op.offset + i * op.hmem_stride;
+		char __user *u = user + i * op.user_stride;
+		unsigned long left;
+
+		if (is_read)
+			left = copy_to_user(u, hmem, elem);
+		else
+			left = copy_from_user(hmem, u, elem);
+
+		copied += elem - left;
+		if (left) {
+			err = -EFAULT;
+			break;
+		}
+		cond_resched();
+	}
+
+	if (put_user(copied, &urw->count))
+		err = -EFAULT;
+put:
+	nvmap_handle_put(h);
+	return err;
+}
+
+static int nvmap_ioctl_param(struct nvmap_client *c, void __user *uarg)
+{
+	struct nvmap_handle_param op;
+	struct nvmap_handle *h;
+	int err = 0;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	h = nvmap_client_handle(c, op.handle);
+	if (!h)
+		return -EINVAL;
+
+	switch (op.param) {
+	case NVMAP_HANDLE_PARAM_SIZE:
+		op.result = h->orig_size;
+		break;
+	case NVMAP_HANDLE_PARAM_ALIGNMENT:
+		op.result = nvmap_vaddr(h) ? h->iova & -h->iova : 0;
+		break;
+	case NVMAP_HANDLE_PARAM_BASE:
+		/* only valid while pinned, like downstream */
+		if (nvmap_vaddr(h) && atomic_read(&h->pins))
+			op.result = h->iova;
+		else
+			op.result = -1u;
+		break;
+	case NVMAP_HANDLE_PARAM_HEAP:
+		op.result = nvmap_vaddr(h) ? h->heap : 0;
+		break;
+	default:
+		err = -EINVAL;
+		break;
+	}
+
+	nvmap_handle_put(h);
+
+	if (!err && copy_to_user(uarg, &op, sizeof(op)))
+		err = -EFAULT;
+	return err;
+}
+
+static void nvmap_unpin_ids(struct nvmap_client *c, const u32 *ids,
+			    unsigned int count)
+{
+	struct nvmap_ref *ref;
+	unsigned int i;
+
+	mutex_lock(&c->lock);
+	for (i = 0; i < count; i++) {
+		ref = xa_load(&c->refs, ids[i]);
+		if (!ref || !ref->pins) {
+			pr_warn_ratelimited("nvmap: %s unpins unpinned handle %u\n",
+					    current->comm, ids[i]);
+			continue;
+		}
+		ref->pins--;
+		atomic_dec(&ref->h->pins);
+	}
+	mutex_unlock(&c->lock);
+}
+
+static int nvmap_pin_ids(struct nvmap_client *c, const u32 *ids, u32 *addrs,
+			 unsigned int count)
+{
+	struct nvmap_ref *ref;
+	unsigned int i;
+	int err = 0;
+
+	mutex_lock(&c->lock);
+	for (i = 0; i < count; i++) {
+		ref = xa_load(&c->refs, ids[i]);
+		if (!ref) {
+			err = -EPERM;
+			break;
+		}
+		if (!nvmap_vaddr(ref->h)) {
+			err = -EINVAL;
+			break;
+		}
+		/* memory is never moved, pinning only counts */
+		ref->pins++;
+		atomic_inc(&ref->h->pins);
+		addrs[i] = ref->h->iova;
+	}
+	mutex_unlock(&c->lock);
+
+	if (err)
+		nvmap_unpin_ids(c, ids, i);
+	return err;
+}
+
+static int nvmap_ioctl_pinop(struct nvmap_client *c, bool is_pin,
+			     void __user *uarg)
+{
+	struct nvmap_pin_handle __user *upin = uarg;
+	struct nvmap_pin_handle op;
+	u32 one_id, one_addr;
+	u32 *ids = &one_id, *addrs = &one_addr;
+	int err;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	if (!op.count)
+		return -EINVAL;
+
+	if (op.count == 1) {
+		one_id = op.handles;
+	} else {
+		ids = kvmalloc_array(op.count, 2 * sizeof(u32), GFP_KERNEL);
+		if (!ids)
+			return -ENOMEM;
+		addrs = ids + op.count;
+
+		if (copy_from_user(ids, nvmap_uptr(op.handles),
+				   op.count * sizeof(u32))) {
+			err = -EFAULT;
+			goto out;
+		}
+	}
+
+	if (!is_pin) {
+		nvmap_unpin_ids(c, ids, op.count);
+		err = 0;
+		goto out;
+	}
+
+	err = nvmap_pin_ids(c, ids, addrs, op.count);
+	if (err)
+		goto out;
+
+	if (op.count == 1)
+		err = put_user(one_addr, &upin->addr);
+	else if (op.addr && copy_to_user(nvmap_uptr(op.addr), addrs,
+					 op.count * sizeof(u32)))
+		err = -EFAULT;
+
+	if (err)
+		nvmap_unpin_ids(c, ids, op.count);
+out:
+	if (ids != &one_id)
+		kvfree(ids);
+	return err;
+}
+
+static int nvmap_ioctl_cache(struct nvmap_client *c, void __user *uarg)
+{
+	struct nvmap_cache_op op;
+	struct nvmap_handle *h;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	if (!op.handle || !op.addr || op.op < NVMAP_CACHE_OP_WB ||
+	    op.op > NVMAP_CACHE_OP_WB_INV)
+		return -EINVAL;
+
+	h = nvmap_client_handle(c, op.handle);
+	if (!h)
+		return -EFAULT;
+
+	/* all mappings are write-combined, there is nothing to maintain */
+	nvmap_handle_put(h);
+	return 0;
+}
+
+static long nvmap_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct nvmap_client *c = filp->private_data;
+	void __user *uarg = (void __user *)arg;
+
+	switch (cmd) {
+	case NVMAP_IOC_CREATE:
+		return nvmap_ioctl_create(c, uarg);
+	case NVMAP_IOC_CLAIM:
+		/* preserved handles aren't supported downstream either */
+		return -ENODEV;
+	case NVMAP_IOC_FROM_ID:
+		return nvmap_ioctl_from_id(c, uarg);
+	case NVMAP_IOC_ALLOC:
+		return nvmap_ioctl_alloc(c, uarg);
+	case NVMAP_IOC_FREE:
+		nvmap_free_id(c, arg);
+		return 0;
+	case NVMAP_IOC_MMAP:
+		return nvmap_ioctl_mmap(c, uarg);
+	case NVMAP_IOC_WRITE:
+	case NVMAP_IOC_READ:
+		return nvmap_ioctl_rw(c, cmd == NVMAP_IOC_READ, uarg);
+	case NVMAP_IOC_PARAM:
+		return nvmap_ioctl_param(c, uarg);
+	case NVMAP_IOC_PIN_MULT:
+	case NVMAP_IOC_UNPIN_MULT:
+		return nvmap_ioctl_pinop(c, cmd == NVMAP_IOC_PIN_MULT, uarg);
+	case NVMAP_IOC_CACHE:
+		return nvmap_ioctl_cache(c, uarg);
+	case NVMAP_IOC_GET_ID:
+		return nvmap_ioctl_get_id(c, uarg);
+	default:
+		pr_warn_ratelimited("nvmap: %s: unknown ioctl %#x\n",
+				    current->comm, cmd);
+		return -ENOTTY;
+	}
+}
+
+static void nvmap_vma_open(struct vm_area_struct *vma)
+{
+	struct nvmap_vma *priv = vma->vm_private_data;
+
+	refcount_inc(&priv->count);
+}
+
+static void nvmap_vma_close(struct vm_area_struct *vma)
+{
+	struct nvmap_vma *priv = vma->vm_private_data;
+
+	if (!refcount_dec_and_test(&priv->count))
+		return;
+
+	if (priv->h)
+		nvmap_handle_put(priv->h);
+	kfree(priv);
+}
+
+/* No fault handler: the VMA is inaccessible until a handle is bound. */
+static const struct vm_operations_struct nvmap_vm_ops = {
+	.open = nvmap_vma_open,
+	.close = nvmap_vma_close,
+};
+
+static int nvmap_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct nvmap_vma *priv;
+
+	/* dma_mmap_wc() maps from the start of the VMA; private mappings would COW */
+	if (vma->vm_pgoff || !(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+
+	priv = kzalloc_obj(*priv);
+	if (!priv)
+		return -ENOMEM;
+
+	refcount_set(&priv->count, 1);
+	vma->vm_private_data = priv;
+	vma->vm_ops = &nvmap_vm_ops;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+
+	return 0;
+}
+
+static int nvmap_open(struct inode *inode, struct file *filp)
+{
+	struct nvmap_client *c;
+
+	c = kzalloc_obj(*c);
+	if (!c)
+		return -ENOMEM;
+
+	mutex_init(&c->lock);
+	xa_init(&c->refs);
+	filp->private_data = c;
+
+	return nonseekable_open(inode, filp);
+}
+
+static int nvmap_release(struct inode *inode, struct file *filp)
+{
+	struct nvmap_client *c = filp->private_data;
+	struct nvmap_ref *ref;
+	unsigned long id;
+
+	/* nothing else can use the client anymore, no locking needed */
+	xa_for_each(&c->refs, id, ref)
+		nvmap_drop_ref(c, ref);
+
+	xa_destroy(&c->refs);
+	kfree(c);
+
+	return 0;
+}
+
+static const struct file_operations nvmap_fops = {
+	.owner = THIS_MODULE,
+	.open = nvmap_open,
+	.release = nvmap_release,
+	.unlocked_ioctl = nvmap_ioctl,
+	.mmap = nvmap_mmap,
+};
+
+/*
+ * Takes a reference to the /dev/nvmap file behind fd, which keeps its client
+ * and handle references alive. Errors as downstream nvmap_client_get_file().
+ */
+struct file *nvmap_fget(int fd)
+{
+	struct file *f = fget(fd);
+
+	if (!f)
+		return ERR_PTR(-EINVAL);
+
+	if (f->f_op != &nvmap_fops) {
+		fput(f);
+		return ERR_PTR(-EFAULT);
+	}
+
+	return f;
+}
+
+static struct miscdevice nvmap_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "nvmap",
+	.fops = &nvmap_fops,
+};
+
+int nvmap_init(void)
+{
+	int err;
+
+	err = misc_register(&nvmap_misc);
+	if (err)
+		return err;
+
+	/* the misc device itself allocates the buffers, through dma-direct */
+	err = dma_coerce_mask_and_coherent(nvmap_dev(), DMA_BIT_MASK(32));
+	if (err)
+		misc_deregister(&nvmap_misc);
+
+	return err;
+}
+
+void nvmap_exit(void)
+{
+	misc_deregister(&nvmap_misc);
+}

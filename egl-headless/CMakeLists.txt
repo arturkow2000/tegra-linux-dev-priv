@@ -1,0 +1,29 @@
+cmake_minimum_required(VERSION 3.20)
+project(egl_headless C)
+
+set(KHRONOS_INCLUDE_DIR "$ENV{KHRONOS_INCLUDE_DIR}" CACHE PATH
+    "Khronos EGL/GLES2 headers (default: $KHRONOS_INCLUDE_DIR)")
+set(NVIDIA_LIB_DIR "" CACHE PATH
+    "Directory with the L4T libEGL.so.1, libGLESv2.so.2 and their dependencies")
+
+if(NOT EXISTS "${KHRONOS_INCLUDE_DIR}/EGL/egl.h")
+    message(FATAL_ERROR "EGL/egl.h not found, set KHRONOS_INCLUDE_DIR")
+endif()
+foreach(lib libEGL.so.1 libGLESv2.so.2)
+    if(NOT EXISTS "${NVIDIA_LIB_DIR}/${lib}")
+        message(FATAL_ERROR "${NVIDIA_LIB_DIR}/${lib} not found, set NVIDIA_LIB_DIR")
+    endif()
+endforeach()
+
+add_executable(egl-headless main.c)
+target_include_directories(egl-headless PRIVATE "${KHRONOS_INCLUDE_DIR}")
+target_compile_options(egl-headless PRIVATE -Wall -Wextra)
+# The blobs have SONAMEs, so linking by path records just the SONAME.
+target_link_libraries(egl-headless PRIVATE
+    "${NVIDIA_LIB_DIR}/libEGL.so.1"
+    "${NVIDIA_LIB_DIR}/libGLESv2.so.2")
+# The blobs pull in more NVIDIA libraries (libnvrm, libnvos, ...) and libX11,
+# which the linker must be able to see. The device's loader finds them at runtime.
+target_link_options(egl-headless PRIVATE "-Wl,-rpath-link,${NVIDIA_LIB_DIR}")
+# It runs on the device, a RUNPATH into this machine's tree is useless there.
+set_target_properties(egl-headless PROPERTIES SKIP_BUILD_RPATH ON)

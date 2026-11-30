@@ -37,7 +37,7 @@
           # for everything else and disabling this will get rid of glibc completely.
           # Can shorten container build time to a minute, as we need only to compile a few core
           # libs (musl, libunwind, libc++) and clang wrappers.
-          includeGlibc = false;
+          includeGlibc = true;
 
           inherit (inputs.nixpkgs) lib;
           mkPkgs =
@@ -229,7 +229,14 @@
             // lib.optionalAttrs (baseToTegra ? "${stdenv.hostPlatform.config}") (
               f baseToTegra.${stdenv.hostPlatform.config}
             );
-          env = mkEnv pkgsMusl.stdenv // lib.optionalAttrs includeGlibc (mkEnv pkgsGlibc.stdenv);
+          env =
+            mkEnv pkgsMusl.stdenv
+            // lib.optionalAttrs includeGlibc (mkEnv pkgsGlibc.stdenv)
+            // {
+              # EGL/GLES2 headers for building against the L4T blobs (egl-headless).
+              # Headers only, so the build platform's copy is fine.
+              KHRONOS_INCLUDE_DIR = "${pkgsMusl.pkgsBuildBuild.libglvnd.dev}/include";
+            };
           packages = [
             # Linux needs unwrapped compiler. Nix wrappers are meant for hosted environments and will completely break the kernel.
             pkgsMusl.pkgsBuildBuild.llvmPackages_latest.clang-unwrapped
@@ -283,6 +290,8 @@
               ];
               buildInputs = (old.buildInputs or [ ]) ++ [ pkgsMusl.pkgsBuildBuild.aws-lc ];
             }))
+            pkgsMusl.pkgsBuildBuild.cmake
+            pkgsMusl.pkgsBuildBuild.ninja
             pkgsMusl.pkgsBuildBuild.ripgrep
             pkgsMusl.pkgsBuildBuild.just
             pkgsMusl.pkgsBuildBuild.just-lsp

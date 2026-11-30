@@ -1,1 +1,2 @@
 obj-m += nvhost_compat.o
+nvhost_compat-y := main.o nvmap.o nvhost_ctrl.o nvhost_channel.o

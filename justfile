@@ -62,6 +62,20 @@ nvhost-load host="":
     scp nvhost-compat/nvhost_compat.ko $"($host):/tmp/"
     ssh $host "rmmod nvhost_compat 2>/dev/null; insmod /tmp/nvhost_compat.ko && dmesg | tail -n 5"
 
+# Build the nvhost-compat ABI test (static, nolibc) and run it on the device
+[arg("host", long, help="Device to run on (default: $TEGRA_HOST or root@192.168.0.163)")]
+nvhost-test host="":
+    #!/usr/bin/env nu
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_HOST? | default root@192.168.0.163 }
+    # nolibc needs the kernel's uapi headers, built in their own directory so
+    # that this can run alongside a kernel build
+    make -s -C external/linux O=build-headers {{ kernel_common_flags }} headers
+    (clang --target=armv7a-linux-gnueabihf -Os -static -nostdlib -fno-stack-protector -fuse-ld=lld -Wall
+        -I external/linux/tools/include/nolibc -I external/linux/build-headers/usr/include -include nolibc.h
+        nvhost-compat/test/nvmap_test.c -o nvhost-compat/test/nvmap_test)
+    scp nvhost-compat/test/nvmap_test $"($host):/tmp/"
+    ssh $host /tmp/nvmap_test
+
 # List new patches on a lore list touching given paths (default: linux-tegra, drivers/soc/tegra/pmc.c)
 [positional-arguments]
 lore-scan *args:

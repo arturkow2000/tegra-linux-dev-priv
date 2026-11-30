@@ -6,16 +6,39 @@
 
 #include <linux/module.h>
 
+#include "nvhost_compat.h"
+
 static int __init nvhost_compat_init(void)
 {
-	pr_info("nvhost-compat: loaded\n");
+	int err;
+
+	err = nvmap_init();
+	if (err)
+		return err;
+
+	err = nvhost_ctrl_init();
+	if (err)
+		goto err_nvmap;
+
+	err = nvhost_channel_init();
+	if (err)
+		goto err_ctrl;
+
 	return 0;
+
+err_ctrl:
+	nvhost_ctrl_exit();
+err_nvmap:
+	nvmap_exit();
+	return err;
 }
 module_init(nvhost_compat_init);
 
 static void __exit nvhost_compat_exit(void)
 {
-	pr_info("nvhost-compat: unloaded\n");
+	nvhost_channel_exit();
+	nvhost_ctrl_exit();
+	nvmap_exit();
 }
 module_exit(nvhost_compat_exit);
 
