@@ -13,8 +13,10 @@
  * (present), locked by the user once rendered (lock_front_buffer) and back to
  * free (release_buffer).
  *
- * Only surfaces are supported so far, plain buffer objects aren't. Buffer
- * states and the links between surfaces and windows are under nvwsi_lock.
+ * Plain buffer objects (gbm_bo_create()) are allocated in nvmap directly,
+ * linear, and handed out the same way. They can't be mapped, written or
+ * imported (ENOSYS), wlroots doesn't need that. Buffer states and the links
+ * between surfaces and windows are under nvwsi_lock.
  */
 
 #include <errno.h>
@@ -40,7 +42,7 @@ struct nvgbm_device {
 
 struct nvgbm_bo {
 	struct gbm_bo base;
-	struct nvwsi_window *win;
+	struct nvwsi_window *win;	/* NULL for plain buffer objects */
 	struct nvwsi_buffer *buf;
 	__u32 nvmap_handle;	/* in the device's nvmap client */
 };
@@ -111,15 +113,66 @@ static int nvgbm_get_format_modifier_plane_count(struct gbm_device *gbm,
 	return 1;
 }
 
+static void nvgbm_bo_free(struct nvgbm_device *dev, struct nvgbm_bo *bo);
+static int nvgbm_bo_gem(struct nvgbm_device *dev, struct nvgbm_bo *bo);
+
+/* Linear only, like surfaces; LINEAR or INVALID must be among the modifiers. */
+static int nvgbm_linear_ok(const uint64_t *modifiers, unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		if (modifiers[i] == DRM_FORMAT_MOD_LINEAR ||
+		    modifiers[i] == DRM_FORMAT_MOD_INVALID)
+			return 1;
+	return !count;
+}
+
 static struct gbm_bo *nvgbm_bo_create(struct gbm_device *gbm, uint32_t width,
 				      uint32_t height, uint32_t format,
 				      uint32_t usage, const uint64_t *modifiers,
 				      const unsigned int count)
 {
-	TRACE("(%p, %ux%u %.4s, usage %#x, %u modifiers) = not supported",
-	      (void *)gbm, width, height, (char *)&format, usage, count);
-	(void)modifiers;
-	errno = ENOSYS;
+	struct nvgbm_device *dev = to_device(gbm);
+	struct nvmap_create_handle create = { 0 };
+	struct nvmap_alloc_handle alloc = {
+		.heap_mask = NVMAP_HEAP_CARVEOUT_GENERIC,
+		.flags = NVMAP_HANDLE_WRITE_COMBINE,
+	};
+	uint32_t cpp;
+	struct nvgbm_bo *bo;
+
+	format = nvgbm_core->v0.format_canonicalize(format);
+	TRACE("(%p, %ux%u %.4s, usage %#x, %u modifiers)", (void *)gbm, width,
+	      height, (char *)&format, usage, count);
+	if (!nvgbm_format_supported(format) || !width || !height ||
+	    width > 16384 || height > 16384 || !nvgbm_linear_ok(modifiers, count)) {
+		errno = EINVAL;
+		return NULL;
+	}
+	cpp = format == DRM_FORMAT_RGB565 ? 2 : 4;
+
+	bo = calloc(1, sizeof(*bo));
+	if (!bo)
+		return NULL;
+	bo->base.gbm = gbm;
+	bo->base.v0.width = width;
+	bo->base.v0.height = height;
+	bo->base.v0.format = format;
+	/* shortcut: 64 byte pitch alignment, enough for the display and the 3D engine so far */
+	bo->base.v0.stride = (width * cpp + 63) & ~63u;
+
+	create.size = bo->base.v0.stride * height;
+	if (ioctl(dev->nvmap, NVMAP_IOC_CREATE, &create))
+		goto fail;
+	bo->nvmap_handle = create.handle;
+	alloc.handle = create.handle;
+	if (ioctl(dev->nvmap, NVMAP_IOC_ALLOC, &alloc) || nvgbm_bo_gem(dev, bo))
+		goto fail;
+	return &bo->base;
+
+fail:
+	nvgbm_bo_free(dev, bo);
 	return NULL;
 }
 
@@ -191,7 +244,9 @@ static uint32_t nvgbm_bo_get_stride(struct gbm_bo *bo, int plane)
 
 static uint32_t nvgbm_bo_get_offset(struct gbm_bo *bo, int plane)
 {
-	return plane ? 0 : to_bo(bo)->buf->surf.offset;
+	struct nvwsi_buffer *buf = to_bo(bo)->buf;
+
+	return plane || !buf ? 0 : buf->surf.offset;
 }
 
 static uint64_t nvgbm_bo_get_modifier(struct gbm_bo *bo)
@@ -201,14 +256,16 @@ static uint64_t nvgbm_bo_get_modifier(struct gbm_bo *bo)
 }
 
 /*
- * Only surface buffers exist, which belong to the window. The loader already
- * called the user data destructor, it must not run again with the window.
+ * Surface buffers belong to the window and stay. The loader already called
+ * the user data destructor, it must not run again.
  */
 static void nvgbm_bo_destroy(struct gbm_bo *bo)
 {
-	TRACE("(%p) of a surface, ignored", (void *)bo);
+	TRACE("(%p)%s", (void *)bo, to_bo(bo)->win ? " of a surface, kept" : "");
 	bo->v0.user_data = NULL;
 	bo->v0.destroy_user_data = NULL;
+	if (!to_bo(bo)->win)
+		nvgbm_bo_free(to_device(bo->gbm), to_bo(bo));
 }
 
 static struct gbm_surface *nvgbm_surface_create(struct gbm_device *gbm,
@@ -218,7 +275,6 @@ static struct gbm_surface *nvgbm_surface_create(struct gbm_device *gbm,
 						const unsigned int count)
 {
 	struct nvgbm_surface *surf;
-	unsigned int i;
 
 	TRACE("(%p, %ux%u %.4s, flags %#x, %u modifiers)", (void *)gbm, width,
 	      height, (char *)&format, flags, count);
@@ -226,11 +282,7 @@ static struct gbm_surface *nvgbm_surface_create(struct gbm_device *gbm,
 		errno = EINVAL;
 		return NULL;
 	}
-	for (i = 0; i < count; i++)
-		if (modifiers[i] == DRM_FORMAT_MOD_LINEAR ||
-		    modifiers[i] == DRM_FORMAT_MOD_INVALID)
-			break;
-	if (count && i == count) {
+	if (!nvgbm_linear_ok(modifiers, count)) {
 		errno = EINVAL;
 		return NULL;
 	}
@@ -414,14 +466,30 @@ static void nvgbm_bo_free(struct nvgbm_device *dev, struct nvgbm_bo *bo)
 	free(bo);
 }
 
+/* The GEM handle of the buffer in the user's DRM device, through a dma-buf. */
+static int nvgbm_bo_gem(struct nvgbm_device *dev, struct nvgbm_bo *bo)
+{
+	struct nvmap_create_handle share = { .handle = bo->nvmap_handle };
+	struct drm_prime_handle prime = { 0 };
+	int err;
+
+	if (ioctl(dev->nvmap, NVMAP_IOC_SHARE, &share))
+		return -1;
+	prime.fd = share.fd;
+	err = ioctl(dev->base.v0.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime);
+	close(share.fd);
+	if (err)
+		return -1;
+	bo->base.v0.handle.u32 = prime.handle;
+	return 0;
+}
+
 /* Exports a window buffer from nvmap into the user's DRM device. */
 static struct nvgbm_bo *nvgbm_bo_export(struct nvgbm_device *dev,
 					struct nvwsi_window *win,
 					struct nvwsi_buffer *buf)
 {
 	struct nvmap_create_handle ref = { .id = NvRmMemGetId(buf->surf.mem) };
-	struct nvmap_create_handle share = { 0 };
-	struct drm_prime_handle prime = { 0 };
 	struct nvgbm_bo *bo;
 
 	bo = calloc(1, sizeof(*bo));
@@ -439,21 +507,12 @@ static struct nvgbm_bo *nvgbm_bo_export(struct nvgbm_device *dev,
 	if (!bo->base.v0.format || ioctl(dev->nvmap, NVMAP_IOC_FROM_ID, &ref))
 		goto fail;
 	bo->nvmap_handle = ref.handle;
-
-	share.handle = ref.handle;
-	if (ioctl(dev->nvmap, NVMAP_IOC_SHARE, &share))
+	if (nvgbm_bo_gem(dev, bo))
 		goto fail;
-	prime.fd = share.fd;
-	if (ioctl(dev->base.v0.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime)) {
-		close(share.fd);
-		goto fail;
-	}
-	close(share.fd);
-	bo->base.v0.handle.u32 = prime.handle;
 
 	TRACE("(%p) buffer %u: nvmap %u, GEM %u, %ux%u %.4s pitch %u",
 	      (void *)win, (unsigned int)(buf - win->buffers), ref.handle,
-	      prime.handle, bo->base.v0.width, bo->base.v0.height,
+	      bo->base.v0.handle.u32, bo->base.v0.width, bo->base.v0.height,
 	      (char *)&bo->base.v0.format, bo->base.v0.stride);
 	return bo;
 

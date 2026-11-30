@@ -15,6 +15,10 @@
  *    gets a GLES2 renderable 8 bit RGB one picked here. That suits users
  *    making it current without surfaces (wlroots); with a surface of a
  *    different config, the blob may refuse it with EGL_BAD_MATCH.
+ *  - EGL_KHR_surfaceless_context: the blob's fails with EGL_BAD_ALLOC when a
+ *    context is made current without surfaces again, so a hidden 1x1
+ *    pbuffer of the context's config is used instead, which
+ *    eglGetCurrentSurface() reports as EGL_NO_SURFACE.
  *  - EGL_EXT_image_dma_buf_import(_modifiers), single plane linear only:
  *    eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT) becomes the blob's
  *    eglCreateImageKHR(EGL_NATIVE_PIXMAP_KHR) of a dma-buf pixmap, which the
@@ -166,10 +170,9 @@ FORWARD(EGLBoolean, eglReleaseTexImage, (EGLDisplay dpy, EGLSurface surface,
 FORWARD(EGLBoolean, eglSwapInterval, (EGLDisplay dpy, EGLint interval),
 	(dpy, interval))
 
-FORWARD(EGLBoolean, eglMakeCurrent, (EGLDisplay dpy, EGLSurface draw,
-	EGLSurface read, EGLContext ctx), (dpy, draw, read, ctx))
+
 FORWARD(EGLContext, eglGetCurrentContext, (void), ())
-FORWARD(EGLSurface, eglGetCurrentSurface, (EGLint readdraw), (readdraw))
+
 FORWARD(EGLDisplay, eglGetCurrentDisplay, (void), ())
 
 FORWARD(EGLBoolean, eglWaitGL, (void), ())
@@ -178,6 +181,37 @@ FORWARD(EGLBoolean, eglSwapBuffers, (EGLDisplay dpy, EGLSurface surface),
 	(dpy, surface))
 FORWARD(EGLBoolean, eglCopyBuffers, (EGLDisplay dpy, EGLSurface surface,
 	EGLNativePixmapType target), (dpy, surface, target))
+
+static EGLSurface hidden_pbuffer(EGLDisplay dpy, EGLContext ctx);
+
+/* Failures are traced with their error, which stays reported. */
+EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw,
+				 EGLSurface read, EGLContext ctx)
+{
+	static EGLBoolean (*fn)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+	static EGLint (*get_error)(void);
+	EGLBoolean ret;
+
+	if (!fn) {
+		fn = real_sym("eglMakeCurrent");
+		get_error = real_sym("eglGetError");
+	}
+	/* the blob's surfaceless contexts fail when made current again */
+	if (draw == EGL_NO_SURFACE && read == EGL_NO_SURFACE &&
+	    ctx != EGL_NO_CONTEXT) {
+		EGLSurface pbuffer = hidden_pbuffer(dpy, ctx);
+
+		draw = read = pbuffer;
+	}
+	proxy_error = EGL_SUCCESS;
+	ret = fn(dpy, draw, read, ctx);
+	if (!ret) {
+		proxy_error = get_error();
+		TRACE("(%p, %p, %p, %p) failed: %#x", dpy, draw, read, ctx,
+		      proxy_error);
+	}
+	return ret;
+}
 
 /* not an EGL function, the blob's libraries may look it up in libEGL */
 EXPORT void NvEglRegClientApi(void *a, void *b)
@@ -245,31 +279,99 @@ EXPORT const char *eglQueryString(EGLDisplay dpy, EGLint name)
 	return exts;
 }
 
-/* EGL_KHR_no_config_context: the contexts made without a config */
-#define MAX_NO_CONFIG_CONTEXTS 64
-static EGLContext no_config_contexts[MAX_NO_CONFIG_CONTEXTS];
+/*
+ * The contexts the proxy keeps something for: whether they were made without
+ * a config, and their hidden pbuffer. Under lock.
+ */
+#define MAX_CONTEXTS 64
+static struct {
+	EGLContext ctx;
+	int no_config;
+	EGLSurface pbuffer;
+} contexts[MAX_CONTEXTS];
 
-static int no_config_context(EGLContext ctx, int add, int remove)
+/* The entry of ctx, a new one if add, or -1. With lock held. */
+static int context_slot(EGLContext ctx, int add)
 {
-	int i, found = 0;
+	int i, free_slot = -1;
+
+	for (i = 0; i < MAX_CONTEXTS; i++) {
+		if (contexts[i].ctx == ctx)
+			return i;
+		if (free_slot < 0 && contexts[i].ctx == EGL_NO_CONTEXT)
+			free_slot = i;
+	}
+	if (!add || free_slot < 0) {
+		if (add)
+			fprintf(stderr, "nvegl: too many contexts\n");
+		return -1;
+	}
+	contexts[free_slot].ctx = ctx;
+	contexts[free_slot].no_config = 0;
+	contexts[free_slot].pbuffer = EGL_NO_SURFACE;
+	return free_slot;
+}
+
+static int is_no_config_context(EGLContext ctx)
+{
+	int i, ret;
 
 	pthread_mutex_lock(&lock);
-	for (i = 0; i < MAX_NO_CONFIG_CONTEXTS; i++) {
-		if (no_config_contexts[i] == ctx) {
-			found = 1;
-			if (remove)
-				no_config_contexts[i] = EGL_NO_CONTEXT;
-			break;
-		}
-	}
-	for (i = 0; add && !found && i < MAX_NO_CONFIG_CONTEXTS; i++) {
-		if (no_config_contexts[i] == EGL_NO_CONTEXT) {
-			no_config_contexts[i] = ctx;
-			found = 1;
-		}
-	}
+	i = context_slot(ctx, 0);
+	ret = i >= 0 && contexts[i].no_config;
 	pthread_mutex_unlock(&lock);
-	return found;
+	return ret;
+}
+
+/* The context's hidden 1x1 pbuffer, made on first use, or EGL_NO_SURFACE. */
+static EGLSurface hidden_pbuffer(EGLDisplay dpy, EGLContext ctx)
+{
+	static const EGLint size[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+	static EGLBoolean (*query)(EGLDisplay, EGLContext, EGLint, EGLint *);
+	static EGLBoolean (*choose)(EGLDisplay, const EGLint *, EGLConfig *,
+				    EGLint, EGLint *);
+	static EGLSurface (*create)(EGLDisplay, EGLConfig, const EGLint *);
+	EGLint attribs[] = { EGL_CONFIG_ID, 0, EGL_NONE }, n;
+	EGLSurface pbuffer = EGL_NO_SURFACE;
+	EGLConfig config;
+	int i;
+
+	if (!query) {
+		query = real_sym("eglQueryContext");
+		choose = real_sym("eglChooseConfig");
+		create = real_sym("eglCreatePbufferSurface");
+	}
+	pthread_mutex_lock(&lock);
+	i = context_slot(ctx, 1);
+	if (i >= 0 && contexts[i].pbuffer == EGL_NO_SURFACE &&
+	    query(dpy, ctx, EGL_CONFIG_ID, &attribs[1]) &&
+	    choose(dpy, attribs, &config, 1, &n) && n) {
+		contexts[i].pbuffer = create(dpy, config, size);
+		TRACE("(%p, %p) = %p", dpy, ctx, contexts[i].pbuffer);
+	}
+	if (i >= 0)
+		pbuffer = contexts[i].pbuffer;
+	pthread_mutex_unlock(&lock);
+	return pbuffer;
+}
+
+EXPORT EGLSurface eglGetCurrentSurface(EGLint readdraw)
+{
+	static EGLSurface (*fn)(EGLint);
+	EGLSurface surface;
+	int i;
+
+	if (!fn)
+		fn = real_sym("eglGetCurrentSurface");
+	proxy_error = EGL_SUCCESS;
+	surface = fn(readdraw);
+	pthread_mutex_lock(&lock);
+	for (i = 0; surface != EGL_NO_SURFACE && i < MAX_CONTEXTS; i++)
+		if (contexts[i].ctx != EGL_NO_CONTEXT &&
+		    contexts[i].pbuffer == surface)
+			surface = EGL_NO_SURFACE;
+	pthread_mutex_unlock(&lock);
+	return surface;
 }
 
 /* The config for contexts made without one, see the top of the file. */
@@ -310,9 +412,15 @@ EXPORT EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config,
 
 	proxy_error = EGL_SUCCESS;
 	ctx = fn(dpy, config, share, attribs);
-	if (ctx != EGL_NO_CONTEXT && no_config &&
-	    !no_config_context(ctx, 1, 0))
-		fprintf(stderr, "nvegl: too many contexts without a config\n");
+	if (ctx != EGL_NO_CONTEXT && no_config) {
+		int i;
+
+		pthread_mutex_lock(&lock);
+		i = context_slot(ctx, 1);
+		if (i >= 0)
+			contexts[i].no_config = 1;
+		pthread_mutex_unlock(&lock);
+	}
 	return ctx;
 }
 
@@ -323,10 +431,25 @@ EXPORT EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx)
 
 	if (!fn)
 		fn = real_sym("eglDestroyContext");
+	static EGLBoolean (*destroy_surface)(EGLDisplay, EGLSurface);
+	EGLSurface pbuffer = EGL_NO_SURFACE;
+	int i;
+
+	if (!destroy_surface)
+		destroy_surface = real_sym("eglDestroySurface");
 	proxy_error = EGL_SUCCESS;
 	ret = fn(dpy, ctx);
-	if (ret)
-		no_config_context(ctx, 0, 1);
+	if (!ret)
+		return ret;
+	pthread_mutex_lock(&lock);
+	i = context_slot(ctx, 0);
+	if (i >= 0) {
+		pbuffer = contexts[i].pbuffer;
+		contexts[i].ctx = EGL_NO_CONTEXT;
+	}
+	pthread_mutex_unlock(&lock);
+	if (pbuffer != EGL_NO_SURFACE)
+		destroy_surface(dpy, pbuffer);
 	return ret;
 }
 
@@ -341,7 +464,7 @@ EXPORT EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx,
 		fn = real_sym("eglQueryContext");
 	proxy_error = EGL_SUCCESS;
 	ret = fn(dpy, ctx, attrib, value);
-	if (ret && attrib == EGL_CONFIG_ID && no_config_context(ctx, 0, 0))
+	if (ret && attrib == EGL_CONFIG_ID && is_no_config_context(ctx))
 		*value = 0;
 	return ret;
 }

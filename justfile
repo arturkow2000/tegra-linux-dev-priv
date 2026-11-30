@@ -195,7 +195,7 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
 # Run labwc with the wlroots GLES2 renderer on the L4T blobs, in a session of its own
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
 [arg("debug", long, value="true", help="Run labwc with full logging (-d)")]
-[arg("seconds", long, help="Stop labwc after this many seconds, 0 for no limit (default: 0)")]
+[arg("seconds", long, help="Stop labwc after this many seconds, 0 for no limit (default: 0); being stopped counts as success")]
 labwc host="" debug="false" seconds="0": (egl-deploy host)
     #!/usr/bin/env nu
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
@@ -206,7 +206,7 @@ labwc host="" debug="false" seconds="0": (egl-deploy host)
     let limit = if {{ seconds }} > 0 { "timeout {{ seconds }} " } else { "" }
     # foot doesn't use EGL, it gets the plain environment
     let foot = "env -u LD_LIBRARY_PATH -u GBM_BACKEND -u GBM_BACKENDS_PATH foot"
-    let cmd = $"cd l4t && mkdir -p labwc-empty && ($dbg_env)LIBSEAT_BACKEND=logind WLR_RENDERER=gles2 WLR_BACKENDS=drm,libinput XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=labwc:wlroots GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ($limit)labwc ($flags) -C $HOME/l4t/labwc-empty -S \"($foot)\""
+    let cmd = $"cd l4t && mkdir -p labwc-empty && ($dbg_env)LIBSEAT_BACKEND=logind WLR_RENDERER=gles2 WLR_BACKENDS=drm,libinput XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=labwc:wlroots GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ($limit)labwc ($flags) -C $HOME/l4t/labwc-empty -S \"($foot)\"; rc=$?; [ $rc = 124 ] && exit 0; exit $rc"
     open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c '($cmd)'"
 
 # Shows an nvmap buffer on the screen through dma-buf export and Tegra DRM, in a

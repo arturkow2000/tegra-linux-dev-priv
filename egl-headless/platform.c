@@ -5,7 +5,8 @@
  * with eglGetPlatformDisplayEXT(), renders a frame into a GBM surface made a
  * window with eglCreatePlatformWindowSurfaceEXT() and locks it as the front
  * buffer. Then makes a context without a config (EGL_KHR_no_config_context)
- * current without surfaces and renders into an FBO with it, like wlroots.
+ * current without surfaces and renders into an FBO with it, like wlroots,
+ * and into a gbm_bo_create() buffer imported as an EGL image.
  * Needs the GBM backend, but no DRM master.
  *
  * platform [/dev/dri/cardN]. libgbm is loaded at run time.
@@ -15,11 +16,13 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #include <gbm.h>
 
 #define W 256
@@ -44,6 +47,11 @@ static struct {
 	void (*release_buffer)(struct gbm_surface *surf, struct gbm_bo *bo);
 	uint32_t (*bo_get_format)(struct gbm_bo *bo);
 	uint32_t (*bo_get_stride)(struct gbm_bo *bo);
+	struct gbm_bo *(*bo_create)(struct gbm_device *gbm, uint32_t width,
+				    uint32_t height, uint32_t format,
+				    uint32_t flags);
+	int (*bo_get_fd)(struct gbm_bo *bo);
+	void (*bo_destroy)(struct gbm_bo *bo);
 } gbm;
 
 static int load_gbm(void)
@@ -62,7 +70,10 @@ static int load_gbm(void)
 	gbm.release_buffer = dlsym(lib, "gbm_surface_release_buffer");
 	gbm.bo_get_format = dlsym(lib, "gbm_bo_get_format");
 	gbm.bo_get_stride = dlsym(lib, "gbm_bo_get_stride");
-	return !gbm.create_device || !gbm.bo_get_stride;
+	gbm.bo_create = dlsym(lib, "gbm_bo_create");
+	gbm.bo_get_fd = dlsym(lib, "gbm_bo_get_fd");
+	gbm.bo_destroy = dlsym(lib, "gbm_bo_destroy");
+	return !gbm.create_device || !gbm.bo_get_stride || !gbm.bo_destroy;
 }
 
 static int egl_fail(const char *what)
@@ -168,6 +179,10 @@ static int no_config(EGLDisplay dpy, GLuint (*make_program)(void))
 	}
 	if (!eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
 		return egl_fail("eglMakeCurrent(no config, no surface)");
+	/* wlroots releases it after setting up and makes it current again */
+	if (!eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) ||
+	    !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
+		return egl_fail("eglMakeCurrent(no config, no surface) again");
 
 	glGenTextures(1, &tex);
 	glBindTexture(GL_TEXTURE_2D, tex);
@@ -206,6 +221,85 @@ static int no_config(EGLDisplay dpy, GLuint (*make_program)(void))
 	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroyContext(dpy, ctx);
 	return 0;
+}
+
+/*
+ * A gbm_bo_create() buffer of an odd width, imported as an EGL image and
+ * cleared red through an FBO, checked through a mapping of its dma-buf.
+ */
+static int bo_test(EGLDisplay dpy, struct gbm_device *dev)
+{
+	static const EGLint attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+	PFNEGLCREATEIMAGEKHRPROC create_image = (PFNEGLCREATEIMAGEKHRPROC)
+		eglGetProcAddress("eglCreateImageKHR");
+	PFNEGLDESTROYIMAGEKHRPROC destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)
+		eglGetProcAddress("eglDestroyImageKHR");
+	PFNGLEGLIMAGETARGETTEXTURE2DOESPROC target = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)
+		eglGetProcAddress("glEGLImageTargetTexture2DOES");
+	EGLint img_attrs[] = {
+		EGL_WIDTH, 100, EGL_HEIGHT, 64,
+		EGL_LINUX_DRM_FOURCC_EXT, GBM_FORMAT_XRGB8888,
+		EGL_DMA_BUF_PLANE0_FD_EXT, -1,
+		EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+		EGL_DMA_BUF_PLANE0_PITCH_EXT, 0,
+		EGL_NONE,
+	};
+	struct gbm_bo *bo;
+	EGLImageKHR image;
+	EGLContext ctx;
+	GLuint tex, fbo;
+	uint8_t *px;
+	uint32_t stride;
+	int fd, ok;
+
+	bo = gbm.bo_create(dev, 100, 64, GBM_FORMAT_XRGB8888,
+			   GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+	if (!bo) {
+		fprintf(stderr, "gbm_bo_create() failed\n");
+		return 1;
+	}
+	stride = gbm.bo_get_stride(bo);
+	fd = gbm.bo_get_fd(bo);
+	img_attrs[7] = fd;
+	img_attrs[11] = stride;
+
+	ctx = eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attrs);
+	if (ctx == EGL_NO_CONTEXT ||
+	    !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
+		return egl_fail("no config context");
+	image = create_image(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL,
+			     img_attrs);
+	if (image == EGL_NO_IMAGE_KHR)
+		return egl_fail("eglCreateImageKHR(gbm_bo)");
+
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	target(GL_TEXTURE_2D, image);
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			       GL_TEXTURE_2D, tex, 0);
+	glViewport(0, 0, 100, 64);
+	glClearColor(1, 0, 0, 1);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glFinish();
+
+	px = mmap(NULL, stride * 64, PROT_READ, MAP_SHARED, fd, 0);
+	ok = px != MAP_FAILED && px[0] == 0 && px[1] == 0 && px[2] == 255 &&
+	     px[63 * stride + 99 * 4 + 2] == 255;
+	printf("gbm_bo 100x64 XR24 stride %u: %s\n", stride, ok ? "red" : "wrong");
+	if (px != MAP_FAILED)
+		munmap(px, stride * 64);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glDeleteFramebuffers(1, &fbo);
+	glDeleteTextures(1, &tex);
+	destroy_image(dpy, image);
+	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroyContext(dpy, ctx);
+	close(fd);
+	gbm.bo_destroy(bo);
+	return !ok;
 }
 
 int main(int argc, char **argv)
@@ -329,7 +423,7 @@ int main(int argc, char **argv)
 	eglDestroySurface(dpy, surface);
 	eglDestroyContext(dpy, ctx);
 
-	if (no_config(dpy, program))
+	if (no_config(dpy, program) || bo_test(dpy, dev))
 		return 1;
 	eglTerminate(dpy);
 	gbm.surface_destroy(gs);
