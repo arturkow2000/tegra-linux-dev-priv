@@ -76,6 +76,29 @@ nvhost-test host="":
     scp nvhost-compat/test/nvmap_test $"($host):/tmp/"
     ssh $host /tmp/nvmap_test
 
+# The blobs go to ~/l4t/lib on the device, never a system location.
+#
+# Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/egl.strace on the device")]
+egl-test host="" strace="false":
+    #!/usr/bin/env nu
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
+    let ssh = [ -o IdentitiesOnly=yes -i scripts/maia_ed25519 ]
+    let libs = [ (pwd) external l4t-drivers usr lib ] | path join
+    if not ("egl-headless/build/build.ninja" | path exists) {
+        (cmake -S egl-headless -B egl-headless/build -G Ninja
+            -DCMAKE_TOOLCHAIN_FILE=tegra.cmake
+            -DTEGRA_TRIPLE=armv7l-unknown-linux-gnueabihf
+            $"-DNVIDIA_LIB_DIR=($libs)")
+    }
+    cmake --build egl-headless/build
+    let rsh = ["ssh" ...$ssh] | str join " "
+    rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
+    rsync -a -e $rsh egl-headless/build/egl-headless $"($host):l4t/"
+    let wrap = if {{ strace }} { "strace -f -o /tmp/egl.strace " } else { "" }
+    ssh ...$ssh $host $"cd ~/l4t && LD_LIBRARY_PATH=$HOME/l4t/lib ($wrap)./egl-headless"
+
 # List new patches on a lore list touching given paths (default: linux-tegra, drivers/soc/tegra/pmc.c)
 [positional-arguments]
 lore-scan *args:
