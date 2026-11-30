@@ -358,9 +358,55 @@ EXPORT NvError NvWsiPixmapCreate(struct nvwsi_context *ctx)
 	return NV_NOT_SUPPORTED;
 }
 
-EXPORT NvError NvWsiGetNativeVisual(struct nvwsi_context *ctx)
+/* DRM/GBM fourccs */
+#define FOURCC(a, b, c, d) \
+	((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
+#define DRM_FORMAT_XRGB8888	FOURCC('X', 'R', '2', '4')
+#define DRM_FORMAT_ARGB8888	FOURCC('A', 'R', '2', '4')
+#define DRM_FORMAT_XBGR8888	FOURCC('X', 'B', '2', '4')
+#define DRM_FORMAT_ABGR8888	FOURCC('A', 'B', '2', '4')
+#define DRM_FORMAT_RGB565	FOURCC('R', 'G', '1', '6')
+
+/*
+ * The colour formats of the EGL configs. Both 32 bpp ones are R, G, B, A in
+ * memory, DRM's ABGR8888, but apps ask for XRGB8888 (kmscube hardcodes it),
+ * so they are offered under both names: libEGL duplicates a config whose
+ * alternative visual differs. libgbm reports the real layout of the buffers,
+ * so that the framebuffers get the right format.
+ */
+static const struct {
+	uint32_t color_format;
+	uint32_t visual;
+	uint32_t alt_visual;
+} nvwsi_visuals[] = {
+	{ 0x201a5314, DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888 }, /* RGBX */
+	{ 0x20105314, DRM_FORMAT_ARGB8888, DRM_FORMAT_ABGR8888 }, /* RGBA */
+	{ 0x101a880a, DRM_FORMAT_RGB565, DRM_FORMAT_RGB565 },
+};
+
+/*
+ * Called for each window capable config; sets its EGL_NATIVE_VISUAL_ID and,
+ * if alt_visual_id differs, a copy of it with that visual. The visual type is
+ * left at EGL_NONE.
+ */
+EXPORT NvError NvWsiGetNativeVisual(struct nvwsi_context *ctx,
+				    uint32_t color_format, int32_t *visual_type,
+				    int32_t *visual_id, int32_t *alt_visual_id)
 {
-	TRACE("(%p) = not supported", (void *)ctx);
+	unsigned int i;
+
+	(void)visual_type;
+	for (i = 0; i < sizeof(nvwsi_visuals) / sizeof(nvwsi_visuals[0]); i++) {
+		if (nvwsi_visuals[i].color_format != color_format)
+			continue;
+		*visual_id = nvwsi_visuals[i].visual;
+		*alt_visual_id = nvwsi_visuals[i].alt_visual;
+		TRACE("(%p, format %#x) = %.4s, %.4s", (void *)ctx,
+		      color_format, (char *)visual_id, (char *)alt_visual_id);
+		return NV_SUCCESS;
+	}
+
+	TRACE("(%p, format %#x) = not supported", (void *)ctx, color_format);
 	return NV_NOT_SUPPORTED;
 }
 
