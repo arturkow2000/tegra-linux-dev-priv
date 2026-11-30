@@ -15,6 +15,10 @@
  *    gets a GLES2 renderable 8 bit RGB one picked here. That suits users
  *    making it current without surfaces (wlroots); with a surface of a
  *    different config, the blob may refuse it with EGL_BAD_MATCH.
+ *  - EGL_EXT_image_dma_buf_import(_modifiers), single plane linear only:
+ *    eglCreateImageKHR(EGL_LINUX_DMA_BUF_EXT) becomes the blob's
+ *    eglCreateImageKHR(EGL_NATIVE_PIXMAP_KHR) of a dma-buf pixmap, which the
+ *    headless libnvwsi imports into nvmap (nvwsi_dmabuf.h).
  *  - eglGetProcAddress() gives the proxy's functions for what it exports.
  *
  * Errors of the proxy's own are reported by eglGetError() until the next
@@ -34,6 +38,8 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+#include "../nvwsi-null/nvwsi_dmabuf.h"
+
 #define EXPORT __attribute__((visibility("default")))
 
 #ifndef EGL_PLATFORM_GBM_KHR
@@ -44,7 +50,13 @@
 #endif
 
 /* added to the blob's display extensions */
-static const char display_extensions[] = " EGL_KHR_no_config_context";
+static const char display_extensions[] =
+	" EGL_KHR_no_config_context"
+	" EGL_EXT_image_dma_buf_import"
+	" EGL_EXT_image_dma_buf_import_modifiers";
+
+#define DRM_FORMAT_MOD_LINEAR	0ull
+#define DRM_FORMAT_MOD_INVALID	0x00ffffffffffffffull
 
 static const char client_extensions[] =
 	"EGL_EXT_client_extensions "
@@ -375,6 +387,160 @@ EXPORT EGLSurface eglCreatePlatformPixmapSurfaceEXT(EGLDisplay dpy,
 	(void)attribs;
 	fail(EGL_BAD_PARAMETER);
 	return EGL_NO_SURFACE;
+}
+
+/* EGL_EXT_image_dma_buf_import */
+
+static void *real_proc(const char *name)
+{
+	static __eglMustCastToProperFunctionPointerType (*fn)(const char *);
+	void *proc;
+
+	if (!fn)
+		fn = real_sym("eglGetProcAddress");
+	proc = (void *)fn(name);
+	if (!proc) {
+		fprintf(stderr, "nvegl: NVIDIA libEGL lacks %s\n", name);
+		abort();
+	}
+	return proc;
+}
+
+/* Fills pix from the attributes, returns an EGL error or EGL_SUCCESS. */
+static EGLint parse_dmabuf(const EGLint *attribs,
+			   struct nvwsi_dmabuf_pixmap *pix)
+{
+	uint64_t modifier = DRM_FORMAT_MOD_INVALID;
+	int have_fd = 0, have_pitch = 0;
+
+	pix->magic = NVWSI_DMABUF_PIXMAP_MAGIC;
+	for (; attribs && attribs[0] != EGL_NONE; attribs += 2) {
+		EGLint value = attribs[1];
+
+		switch (attribs[0]) {
+		case EGL_WIDTH:
+			pix->width = value;
+			break;
+		case EGL_HEIGHT:
+			pix->height = value;
+			break;
+		case EGL_LINUX_DRM_FOURCC_EXT:
+			pix->drm_format = value;
+			break;
+		case EGL_DMA_BUF_PLANE0_FD_EXT:
+			pix->fd = value;
+			have_fd = 1;
+			break;
+		case EGL_DMA_BUF_PLANE0_OFFSET_EXT:
+			pix->offset = value;
+			break;
+		case EGL_DMA_BUF_PLANE0_PITCH_EXT:
+			pix->pitch = value;
+			have_pitch = 1;
+			break;
+		case EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT:
+			modifier = (modifier & ~0xffffffffull) | (uint32_t)value;
+			break;
+		case EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT:
+			modifier = (modifier & 0xffffffffull) |
+				   (uint64_t)(uint32_t)value << 32;
+			break;
+		/* hints for YUV formats, which aren't supported anyway */
+		case EGL_YUV_COLOR_SPACE_HINT_EXT:
+		case EGL_SAMPLE_RANGE_HINT_EXT:
+		case EGL_YUV_CHROMA_HORIZONTAL_SITING_HINT_EXT:
+		case EGL_YUV_CHROMA_VERTICAL_SITING_HINT_EXT:
+		case EGL_IMAGE_PRESERVED_KHR:
+			break;
+		/* the other planes: all formats are single plane */
+		case EGL_DMA_BUF_PLANE1_FD_EXT:
+		case EGL_DMA_BUF_PLANE2_FD_EXT:
+		case EGL_DMA_BUF_PLANE3_FD_EXT:
+			return EGL_BAD_MATCH;
+		default:
+			return EGL_BAD_ATTRIBUTE;
+		}
+	}
+
+	if (!pix->width || !pix->height || !pix->drm_format || !have_fd ||
+	    !have_pitch)
+		return EGL_BAD_PARAMETER;
+	if (!nvwsi_dmabuf_color_format(pix->drm_format) ||
+	    (modifier != DRM_FORMAT_MOD_LINEAR &&
+	     modifier != DRM_FORMAT_MOD_INVALID))
+		return EGL_BAD_MATCH;
+	return EGL_SUCCESS;
+}
+
+EXPORT EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx,
+				     EGLenum target, EGLClientBuffer buffer,
+				     const EGLint *attribs)
+{
+	static PFNEGLCREATEIMAGEKHRPROC fn;
+	struct nvwsi_dmabuf_pixmap pix = { 0 };
+	EGLint err;
+
+	if (!fn)
+		fn = real_proc("eglCreateImageKHR");
+	if (target != EGL_LINUX_DMA_BUF_EXT) {
+		proxy_error = EGL_SUCCESS;
+		return fn(dpy, ctx, target, buffer, attribs);
+	}
+
+	if (ctx != EGL_NO_CONTEXT || buffer)
+		err = EGL_BAD_PARAMETER;
+	else
+		err = parse_dmabuf(attribs, &pix);
+	TRACE("(%p, fd %d, %ux%u %.4s pitch %u offset %u) = %#x", dpy, pix.fd,
+	      pix.width, pix.height, (char *)&pix.drm_format, pix.pitch,
+	      pix.offset, err);
+	if (err != EGL_SUCCESS) {
+		fail(err);
+		return EGL_NO_IMAGE_KHR;
+	}
+
+	/* the blob passes the pixmap to NvWsiPixmapCreate(), see nvwsi.c */
+	proxy_error = EGL_SUCCESS;
+	return fn(dpy, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR,
+		  (EGLClientBuffer)&pix, NULL);
+}
+
+/* EGL_EXT_image_dma_buf_import_modifiers: linear only, not external only */
+
+EXPORT EGLBoolean eglQueryDmaBufFormatsEXT(EGLDisplay dpy, EGLint max,
+					   EGLint *formats, EGLint *num)
+{
+	EGLint i;
+
+	(void)dpy;
+	if (max < 0 || (max && !formats) || !num)
+		return fail(EGL_BAD_PARAMETER);
+	proxy_error = EGL_SUCCESS;
+	*num = NVWSI_DMABUF_NUM_FORMATS;
+	for (i = 0; i < max && i < *num; i++)
+		formats[i] = nvwsi_dmabuf_formats[i].drm_format;
+	if (max)
+		*num = i;
+	return EGL_TRUE;
+}
+
+EXPORT EGLBoolean eglQueryDmaBufModifiersEXT(EGLDisplay dpy, EGLint format,
+					     EGLint max, EGLuint64KHR *modifiers,
+					     EGLBoolean *external_only,
+					     EGLint *num)
+{
+	(void)dpy;
+	if (max < 0 || (max && !modifiers) || !num ||
+	    !nvwsi_dmabuf_color_format(format))
+		return fail(EGL_BAD_PARAMETER);
+	proxy_error = EGL_SUCCESS;
+	*num = 1;
+	if (max) {
+		modifiers[0] = DRM_FORMAT_MOD_LINEAR;
+		if (external_only)
+			external_only[0] = EGL_FALSE;
+	}
+	return EGL_TRUE;
 }
 
 /* The proxy's functions by name, the blob's for the rest. */

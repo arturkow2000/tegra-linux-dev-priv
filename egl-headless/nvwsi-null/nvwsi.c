@@ -5,9 +5,9 @@
  * windows) and an X11 backend, which claims every native display and fails
  * without the TEGRA-EGL extension of NVIDIA's X driver. This one has no X:
  * displays are left unclaimed, as the original does when no backend wants
- * them, pixmaps are refused, and windows are either offscreen ones like the
- * original Null backend's or GBM surfaces of the GBM backend in gbm.c, each
- * with a small swap chain.
+ * them, windows are either offscreen ones like the original Null backend's or
+ * GBM surfaces of the GBM backend in gbm.c, each with a small swap chain, and
+ * pixmaps are dma-bufs described by the EGL proxy (nvwsi_dmabuf.h).
  *
  * The interface was reconstructed from the original's disassembly, see
  * WSI.md.
@@ -16,9 +16,15 @@
 /* PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP */
 #define _GNU_SOURCE
 
+#include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
+#include "nvmap_abi.h"
 #include "nvwsi.h"
+#include "nvwsi_dmabuf.h"
 
 pthread_mutex_t nvwsi_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
@@ -326,10 +332,104 @@ EXPORT NvError NvWsiWindowCreate(struct nvwsi_context *ctx, void *native,
 	return NV_SUCCESS;
 }
 
-EXPORT NvError NvWsiPixmapCreate(struct nvwsi_context *ctx)
+/*
+ * The pixmap object libEGL keeps, e.g. for EGL images. Only the members up to
+ * num_surfaces are the interface; the methods in between are optional.
+ */
+struct nvwsi_pixmap {
+	void (*destroy)(struct nvwsi_pixmap *pix);
+	void *methods[5];
+	uint32_t flags;
+	NvRmSurface surfaces[3];
+	uint32_t num_surfaces;
+};
+
+_Static_assert(offsetof(struct nvwsi_pixmap, flags) == 0x18, "flags");
+_Static_assert(offsetof(struct nvwsi_pixmap, surfaces) == 0x1c, "surfaces");
+_Static_assert(offsetof(struct nvwsi_pixmap, num_surfaces) == 0x7c, "num");
+
+NvError NvRmMemHandleFromId(uint32_t id, NvRmMemHandle *mem);
+
+static void pixmap_destroy(struct nvwsi_pixmap *pix)
 {
-	TRACE("(%p) = not supported", (void *)ctx);
-	return NV_NOT_SUPPORTED;
+	TRACE("(%p)", (void *)pix);
+	NvRmMemHandleFree(pix->surfaces[0].mem);
+	free(pix);
+}
+
+/*
+ * A libnvrm handle of a dma-buf: imported into an nvmap client of our own,
+ * which makes it global, and opened by ID in libnvrm's, like the original's
+ * X11 backend opens the X server's pixmaps.
+ */
+static NvError pixmap_import(int fd, NvRmMemHandle *mem)
+{
+	static int nvmap = -1;
+	struct nvmap_create_handle imp = { .fd = fd };
+	NvError err = NV_SUCCESS;
+
+	pthread_mutex_lock(&nvwsi_lock);
+	if (nvmap < 0)
+		nvmap = open("/dev/nvmap", O_RDWR | O_CLOEXEC);
+	if (nvmap < 0 || ioctl(nvmap, NVMAP_IOC_FROM_FD, &imp)) {
+		fprintf(stderr, "nvwsi: importing dma-buf %d failed: %s\n", fd,
+			strerror(errno));
+		pthread_mutex_unlock(&nvwsi_lock);
+		return NV_NOT_SUPPORTED;
+	}
+	/* the handle value is its global ID */
+	if (NvRmMemHandleFromId(imp.handle, mem))
+		err = NV_NOT_SUPPORTED;
+	/* libnvrm's client holds it now */
+	ioctl(nvmap, NVMAP_IOC_FREE, imp.handle);
+	pthread_mutex_unlock(&nvwsi_lock);
+	return err;
+}
+
+/* Pixmaps are dma-bufs described by the EGL proxy, see nvwsi_dmabuf.h. */
+EXPORT NvError NvWsiPixmapCreate(struct nvwsi_context *ctx, void *native,
+				 uint32_t arg, struct nvwsi_pixmap **out)
+{
+	const struct nvwsi_dmabuf_pixmap *dmabuf = native;
+	struct nvwsi_pixmap *pix;
+	uint32_t color_format;
+	NvError err;
+
+	/* X11 pixmap IDs are small, anything else must be ours */
+	if ((uintptr_t)native < 0x10000 ||
+	    dmabuf->magic != NVWSI_DMABUF_PIXMAP_MAGIC) {
+		TRACE("(%p, %p) = not supported", (void *)ctx, native);
+		return NV_NOT_SUPPORTED;
+	}
+	color_format = nvwsi_dmabuf_color_format(dmabuf->drm_format);
+	TRACE("(%p, fd %d, %ux%u %.4s pitch %u offset %u, arg %#x)",
+	      (void *)ctx, dmabuf->fd, dmabuf->width, dmabuf->height,
+	      (const char *)&dmabuf->drm_format, dmabuf->pitch,
+	      dmabuf->offset, arg);
+	if (!color_format)
+		return NV_NOT_SUPPORTED;
+
+	pix = calloc(1, sizeof(*pix));
+	if (!pix)
+		return NV_INSUFFICIENT_MEMORY;
+
+	err = pixmap_import(dmabuf->fd, &pix->surfaces[0].mem);
+	if (err) {
+		free(pix);
+		return err;
+	}
+
+	pix->destroy = pixmap_destroy;
+	pix->flags = 1;			/* as the X11 backend's */
+	pix->surfaces[0].width = dmabuf->width;
+	pix->surfaces[0].height = dmabuf->height;
+	pix->surfaces[0].color_format = color_format;
+	pix->surfaces[0].layout = NV_RM_SURFACE_LAYOUT_PITCH;
+	pix->surfaces[0].pitch = dmabuf->pitch;
+	pix->surfaces[0].offset = dmabuf->offset;
+	pix->num_surfaces = 1;
+	*out = pix;
+	return NV_SUCCESS;
 }
 
 /*

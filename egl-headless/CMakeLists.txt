@@ -16,7 +16,7 @@ foreach(lib libEGL.so.1 libGLESv2.so.2)
 endforeach()
 
 # Programs linked straight against the NVIDIA libEGL and libGLESv2
-foreach(app egl-headless triangle window platform)
+foreach(app egl-headless triangle window platform dmabuf)
     add_executable(${app})
     target_include_directories(${app} PRIVATE "${KHRONOS_INCLUDE_DIR}")
     target_compile_options(${app} PRIVATE -Wall -Wextra)
@@ -35,6 +35,7 @@ target_sources(egl-headless PRIVATE main.c)
 target_sources(triangle PRIVATE triangle.c)
 target_sources(window PRIVATE window.c)
 target_sources(platform PRIVATE platform.c)
+target_sources(dmabuf PRIVATE dmabuf.c)
 
 # Headless libnvwsi.so replacing the L4T one, which needs NVIDIA's X driver,
 # with a GBM backend for Mesa's libgbm built in. Deployed to their own
@@ -52,6 +53,8 @@ endif()
 
 # platform.c loads libgbm at run time, but needs gbm.h
 target_include_directories(platform PRIVATE "${GBM_INCLUDE_DIR}")
+# drm.h for dumb buffers
+target_include_directories(dmabuf PRIVATE "${LIBDRM_INCLUDE_DIR}/libdrm")
 
 add_library(nvwsi SHARED nvwsi-null/nvwsi.c nvwsi-null/gbm.c)
 target_include_directories(nvwsi PRIVATE

@@ -99,7 +99,7 @@ egl-deploy host="":
     }
     cmake --build egl-headless/build
     rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
-    rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window egl-headless/build/platform $"($host):l4t/"
+    rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window egl-headless/build/platform egl-headless/build/dmabuf $"($host):l4t/"
     rsync -a --mkpath -e $rsh egl-headless/build/egl-proxy/libEGL.so.1 $"($host):l4t/egl/"
     rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
     rsync -a --mkpath -e $rsh egl-headless/build/gbm/tegra_gbm.so $"($host):l4t/gbm/"
@@ -107,13 +107,13 @@ egl-deploy host="":
 # Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
 [arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/egl.strace on the device")]
-[arg("app", long, help="Program to run: egl-headless (default), triangle, window or platform")]
+[arg("app", long, help="Program to run: egl-headless (default), triangle, window, platform or dmabuf")]
 egl-test host="" strace="false" app="egl-headless": (egl-deploy host)
     #!/usr/bin/env nu
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
     let wrap = if {{ strace }} { "strace -f -o /tmp/egl.strace " } else { "" }
-    # platform takes the DRM card, the others no arguments
-    let args = if "{{ app }}" == "platform" {
+    # platform and dmabuf take the DRM card, the others no arguments
+    let args = if "{{ app }}" in [ platform dmabuf ] {
         ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host "ls /dev/dri/card* | head -n 1" | str trim
     } else { "" }
     (ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host

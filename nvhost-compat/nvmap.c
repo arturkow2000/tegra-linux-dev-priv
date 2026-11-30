@@ -642,7 +642,8 @@ detach:
 
 /*
  * Gives the client a handle of a dma-buf: the one it was exported from for
- * ours, a new one otherwise. Holding the fd is the permission.
+ * ours, a new one otherwise. Holding the fd is the permission, which makes
+ * the handle global.
  */
 static int nvmap_ioctl_from_fd(struct nvmap_client *c, void __user *uarg)
 {
@@ -677,6 +678,12 @@ static int nvmap_ioctl_from_fd(struct nvmap_client *c, void __user *uarg)
 		}
 	}
 	dma_buf_put(buf);
+
+	/*
+	 * Whoever has the dma-buf may share it on, so its handle may be
+	 * duplicated by ID too, which libnvrm needs (NvRmMemHandleFromId()).
+	 */
+	h->global = true;
 
 	op.handle = h->id;
 	err = nvmap_add_ref(c, h);
