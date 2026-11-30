@@ -77,7 +77,8 @@ nvhost-test host="":
     ssh $host /tmp/nvmap_test
 
 # The blobs go to ~/l4t/lib on the device, never a system location, with the
-# headless libnvwsi.so in ~/l4t/wsi in front of them.
+# headless libnvwsi.so in ~/l4t/wsi in front of them and its GBM backend for
+# Mesa's libgbm in ~/l4t/gbm.
 #
 # Build egl-headless and deploy it with the L4T blobs to the device's unprivileged user
 [arg("host", long, help="Device and user to deploy to (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
@@ -96,6 +97,7 @@ egl-deploy host="":
     rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
     rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window $"($host):l4t/"
     rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
+    rsync -a --mkpath -e $rsh egl-headless/build/gbm/tegra_gbm.so $"($host):l4t/gbm/"
 
 # Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
@@ -167,8 +169,12 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
         let card = ssh $root "ls /dev/dri/card* | head -n 1" | str trim
         $"-D ($card) ($args)"
     }
-    # stopped by the timeout, which is how it ends
-    let cmd = $"cd l4t && LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib timeout {{ seconds }} ($wrap)./kmscube ($args); rc=$?; [ $rc = 124 ] && exit 0; exit $rc"
+    # NVWSI_DEBUG and NVWSI_DUMP are passed on, see egl-headless/nvwsi-null
+    let wsi_env = [ NVWSI_DEBUG NVWSI_DUMP ] | where { |v| ($env | get -o $v) != null } | each { |v| $"($v)=($env | get $v) " } | str join
+    # kmscube quits ("user interrupted!") once stdin is readable, which a pipe
+    # from sleep makes it after the given time; timeout in case it hangs
+    let limit = {{ seconds }} + 10
+    let cmd = $"cd l4t && sleep {{ seconds }} | ($wsi_env)GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib timeout ($limit) ($wrap)./kmscube ($args)"
     open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c '($cmd)'"
 
 # Shows an nvmap buffer on the screen through dma-buf export and Tegra DRM, in a

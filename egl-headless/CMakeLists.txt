@@ -35,9 +35,26 @@ target_sources(egl-headless PRIVATE main.c)
 target_sources(triangle PRIVATE triangle.c)
 target_sources(window PRIVATE window.c)
 
-# Headless libnvwsi.so replacing the L4T one, which needs NVIDIA's X driver.
-# Deployed to its own directory, ahead of the blobs in LD_LIBRARY_PATH.
-add_library(nvwsi SHARED nvwsi-null/nvwsi.c)
+# Headless libnvwsi.so replacing the L4T one, which needs NVIDIA's X driver,
+# with a GBM backend for Mesa's libgbm built in. Deployed to their own
+# directories, ahead of the blobs in LD_LIBRARY_PATH and in GBM_BACKENDS_PATH.
+set(GBM_INCLUDE_DIR "$ENV{GBM_INCLUDE_DIR}" CACHE PATH
+    "gbm.h of Mesa's libgbm (default: $GBM_INCLUDE_DIR)")
+set(LIBDRM_INCLUDE_DIR "$ENV{LIBDRM_INCLUDE_DIR}" CACHE PATH
+    "libdrm headers (default: $LIBDRM_INCLUDE_DIR)")
+if(NOT EXISTS "${GBM_INCLUDE_DIR}/gbm.h")
+    message(FATAL_ERROR "gbm.h not found, set GBM_INCLUDE_DIR")
+endif()
+if(NOT EXISTS "${LIBDRM_INCLUDE_DIR}/libdrm/drm.h")
+    message(FATAL_ERROR "libdrm/drm.h not found, set LIBDRM_INCLUDE_DIR")
+endif()
+
+add_library(nvwsi SHARED nvwsi-null/nvwsi.c nvwsi-null/gbm.c)
+target_include_directories(nvwsi PRIVATE
+    "${GBM_INCLUDE_DIR}"
+    "${LIBDRM_INCLUDE_DIR}/libdrm"
+    # nvmap_abi.h
+    "${CMAKE_CURRENT_SOURCE_DIR}/../nvhost-compat")
 target_compile_options(nvwsi PRIVATE -Wall -Wextra -fvisibility=hidden)
 # libnvrm for the window buffers, libnvrm_graphics for fences
 target_link_libraries(nvwsi PRIVATE
@@ -47,4 +64,14 @@ target_link_options(nvwsi PRIVATE "-Wl,-rpath-link,${NVIDIA_LIB_DIR}")
 set_target_properties(nvwsi PROPERTIES
     OUTPUT_NAME nvwsi
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/nvwsi-null"
+    SKIP_BUILD_RPATH ON)
+
+add_library(tegra_gbm SHARED nvwsi-null/tegra_gbm.c)
+target_include_directories(tegra_gbm PRIVATE "${GBM_INCLUDE_DIR}")
+target_compile_options(tegra_gbm PRIVATE -Wall -Wextra -fvisibility=hidden)
+target_link_libraries(tegra_gbm PRIVATE nvwsi)
+target_link_options(tegra_gbm PRIVATE "-Wl,-rpath-link,${NVIDIA_LIB_DIR}")
+set_target_properties(tegra_gbm PROPERTIES
+    PREFIX ""
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/gbm"
     SKIP_BUILD_RPATH ON)

@@ -5,84 +5,17 @@
  * windows) and an X11 backend, which claims every native display and fails
  * without the TEGRA-EGL extension of NVIDIA's X driver. This one has no X:
  * displays are left unclaimed, as the original does when no backend wants
- * them, pixmaps and visuals are refused, and windows are offscreen ones like
- * the original Null backend's, with a small swap chain.
+ * them, pixmaps are refused, and windows are either offscreen ones like the
+ * original Null backend's or GBM surfaces of the GBM backend in gbm.c, each
+ * with a small swap chain.
  *
  * The interface was reconstructed from the original's disassembly, see
  * WSI.md.
  */
 
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-#define EXPORT __attribute__((visibility("default")))
-
-/* NVWSI_DEBUG=1 traces every call to stderr */
-#define TRACE(fmt, ...) do {						\
-	if (getenv("NVWSI_DEBUG"))					\
-		fprintf(stderr, "nvwsi: %s" fmt "\n", __func__,	\
-			##__VA_ARGS__);					\
-} while (0)
-
-/* NvError values the original returns */
-#define NV_SUCCESS		0
-#define NV_NOT_SUPPORTED	2
-#define NV_INSUFFICIENT_MEMORY	6
-
-typedef uint32_t NvError;
-typedef void *NvRmDeviceHandle;
-typedef void *NvRmMemHandle;
-
-typedef struct {
-	uint32_t syncpt_id;
-	uint32_t value;
-} NvRmFence;
-
-typedef struct {
-	uint32_t width;
-	uint32_t height;
-	uint32_t color_format;
-	uint32_t layout;
-	uint32_t pitch;
-	NvRmMemHandle mem;
-	uint32_t offset;
-	void *base;
-} NvRmSurface;
-
-/* fences on it are already reached, libEGL passes them after a glFinish() */
-#define NV_RM_INVALID_SYNCPT		0xffffffffu
-
-#define NV_RM_SURFACE_LAYOUT_PITCH	1
-#define NVOS_MEM_READ			1
-
-/* libnvrm and libnvrm_graphics */
-void NvRmSurfaceComputePitch(NvRmDeviceHandle rm, uint32_t flags,
-			     NvRmSurface *surf);
-uint32_t NvRmSurfaceComputeSize(NvRmSurface *surf);
-uint32_t NvRmSurfaceComputeAlignment(NvRmDeviceHandle rm, NvRmSurface *surf);
-NvError NvRmMemHandleCreate(NvRmDeviceHandle rm, NvRmMemHandle *mem,
-			    uint32_t size);
-NvError NvRmMemAlloc(NvRmMemHandle mem, const void *heaps, uint32_t num_heaps,
-		     uint32_t align, uint32_t coherency);
-void NvRmMemHandleFree(NvRmMemHandle mem);
-NvError NvRmMemMap(NvRmMemHandle mem, uint32_t offset, uint32_t size,
-		   uint32_t flags, void **ptr);
-void NvRmMemUnmap(NvRmMemHandle mem, void *ptr, uint32_t size);
-NvError NvRmFenceWait(NvRmDeviceHandle rm, const NvRmFence *fence,
-		      uint32_t timeout);
-
-/*
- * Only what the exported functions read back; libEGL treats the context as
- * opaque. The original's is 0x68 bytes.
- */
-struct nvwsi_context {
-	void *rm;
-	int display_refs;
-	void *callbacks[4];
-};
+#include "nvwsi.h"
 
 struct nvwsi_display_caps {
 	uint32_t a;
@@ -147,39 +80,6 @@ EXPORT void NvWsiGetDisplayCaps(struct nvwsi_context *ctx,
 #define OFFSCREEN_WIDTH(native)		(((uintptr_t)(native) >> 14) & 0x3fff)
 #define OFFSCREEN_HEIGHT(native)	((uintptr_t)(native) & 0x3fff)
 
-#define NUM_BUFFERS 3
-
-struct nvwsi_buffer {
-	NvRmSurface surf;
-	NvRmFence fence;		/* rendering into it finished */
-	int has_fence;
-};
-
-/*
- * The window object libEGL calls through. Only the members up to fn30 are
- * the interface, at the offsets checked below.
- */
-struct nvwsi_window {
-	void (*destroy)(struct nvwsi_window *win);
-	void *unused[5];
-	uint32_t flags;
-	NvError (*get_buffers)(struct nvwsi_window *win, NvRmSurface *color,
-			       NvRmSurface *aux1, NvRmSurface *aux2, uint8_t a,
-			       NvRmFence *fences, uint32_t *num_fences,
-			       uint8_t *b);
-	NvError (*present)(struct nvwsi_window *win, const NvRmFence *done,
-			   uint32_t c, uint8_t d, uint8_t e);
-	void *fn24;
-	NvError (*fn28)(struct nvwsi_window *win, void *out);
-	void *fn2c;
-	void *fn30;
-
-	struct nvwsi_context *ctx;
-	struct nvwsi_buffer buffers[NUM_BUFFERS];
-	unsigned int back;		/* buffer handed out for rendering */
-	unsigned int frame;
-};
-
 _Static_assert(offsetof(struct nvwsi_window, flags) == 0x18, "flags");
 _Static_assert(offsetof(struct nvwsi_window, get_buffers) == 0x1c, "get");
 _Static_assert(offsetof(struct nvwsi_window, present) == 0x20, "present");
@@ -190,6 +90,8 @@ static void window_destroy(struct nvwsi_window *win)
 	int i;
 
 	TRACE("(%p)", (void *)win);
+	/* also once the GBM surface is gone, its buffers are still exported */
+	nvgbm_window_detach(win);
 	for (i = 0; i < NUM_BUFFERS; i++)
 		if (win->buffers[i].surf.mem)
 			NvRmMemHandleFree(win->buffers[i].surf.mem);
@@ -197,15 +99,49 @@ static void window_destroy(struct nvwsi_window *win)
 }
 
 /*
+ * Picks the buffer to render into for a GBM surface: the one being rendered
+ * already, or a free one. The others are queued or held by the GBM user.
+ */
+static int window_gbm_back(struct nvwsi_window *win)
+{
+	int i;
+
+	for (i = 0; i < NUM_BUFFERS; i++)
+		if (win->buffers[i].state == BUFFER_RENDERING)
+			return i;
+	for (i = 0; i < NUM_BUFFERS; i++) {
+		if (win->buffers[i].state == BUFFER_FREE) {
+			win->buffers[i].state = BUFFER_RENDERING;
+			return i;
+		}
+	}
+	return -1;
+}
+
+/*
  * Hands out the back buffer, with the fence of its last rendering, which the
- * consumer of the presented frame would extend to its own release.
+ * consumer of the presented frame would extend to its own release. GBM
+ * buffers are only free again once rendering finished and the user released
+ * them, so they need no fence.
  */
 static NvError window_get_buffers(struct nvwsi_window *win, NvRmSurface *color,
 				  NvRmSurface *aux1, NvRmSurface *aux2,
 				  uint8_t a, NvRmFence *fences,
 				  uint32_t *num_fences, uint8_t *b)
 {
-	struct nvwsi_buffer *buf = &win->buffers[win->back];
+	struct nvwsi_buffer *buf;
+
+	if (win->gbm) {
+		int back = window_gbm_back(win);
+
+		if (back < 0) {
+			TRACE("(%p) no free buffer", (void *)win);
+			return NV_INSUFFICIENT_MEMORY;
+		}
+		win->back = back;
+		win->buffers[back].has_fence = 0;
+	}
+	buf = &win->buffers[win->back];
 
 	TRACE("(%p, a %u) buffer %u", (void *)win, a, win->back);
 	*color = buf->surf;
@@ -269,7 +205,13 @@ static NvError window_present(struct nvwsi_window *win, const NvRmFence *done,
 	if (dump)
 		window_dump(win, buf, dump);
 
-	win->back = (win->back + 1) % NUM_BUFFERS;
+	if (win->gbm) {
+		/* for gbm_surface_lock_front_buffer(), in present order */
+		buf->state = BUFFER_QUEUED;
+		buf->queued = win->frame;
+	} else {
+		win->back = (win->back + 1) % NUM_BUFFERS;
+	}
 	win->frame++;
 	return NV_SUCCESS;
 }
@@ -311,19 +253,27 @@ static NvError window_alloc_buffer(struct nvwsi_window *win, NvRmSurface *surf,
 	return err;
 }
 
+/* Windows are offscreen ones, or GBM surfaces from our GBM backend. */
 EXPORT NvError NvWsiWindowCreate(struct nvwsi_context *ctx, void *native,
 				 uint32_t color_format, uint8_t flag,
 				 uint32_t extra, struct nvwsi_window **out)
 {
 	uint32_t width = OFFSCREEN_WIDTH(native);
 	uint32_t height = OFFSCREEN_HEIGHT(native);
+	struct nvgbm_surface *gbm = NULL;
 	struct nvwsi_window *win;
 	NvError err;
 	int i;
 
 	TRACE("(%p, native %p, format %#x, flag %u, extra %#x)", (void *)ctx,
 	      native, color_format, flag, extra);
-	if (OFFSCREEN_TAG(native) != 0xc || !width || !height)
+	if (OFFSCREEN_TAG(native) != 0xc) {
+		gbm = nvgbm_surface_from_native(native);
+		if (!gbm)
+			return NV_NOT_SUPPORTED;
+		nvgbm_surface_size(gbm, &width, &height);
+	}
+	if (!width || !height)
 		return NV_NOT_SUPPORTED;
 
 	win = calloc(1, sizeof(*win));
@@ -346,8 +296,14 @@ EXPORT NvError NvWsiWindowCreate(struct nvwsi_context *ctx, void *native,
 		}
 	}
 
-	TRACE(" = %p, %ux%u pitch %u", (void *)win, width, height,
-	      win->buffers[0].surf.pitch);
+	/* shares the buffers with the GBM user */
+	if (gbm && nvgbm_window_attach(gbm, win)) {
+		window_destroy(win);
+		return NV_INSUFFICIENT_MEMORY;
+	}
+
+	TRACE(" = %p, %ux%u pitch %u%s", (void *)win, width, height,
+	      win->buffers[0].surf.pitch, gbm ? ", GBM" : "");
 	*out = win;
 	return NV_SUCCESS;
 }
@@ -358,21 +314,12 @@ EXPORT NvError NvWsiPixmapCreate(struct nvwsi_context *ctx)
 	return NV_NOT_SUPPORTED;
 }
 
-/* DRM/GBM fourccs */
-#define FOURCC(a, b, c, d) \
-	((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
-#define DRM_FORMAT_XRGB8888	FOURCC('X', 'R', '2', '4')
-#define DRM_FORMAT_ARGB8888	FOURCC('A', 'R', '2', '4')
-#define DRM_FORMAT_XBGR8888	FOURCC('X', 'B', '2', '4')
-#define DRM_FORMAT_ABGR8888	FOURCC('A', 'B', '2', '4')
-#define DRM_FORMAT_RGB565	FOURCC('R', 'G', '1', '6')
-
 /*
  * The colour formats of the EGL configs. Both 32 bpp ones are R, G, B, A in
  * memory, DRM's ABGR8888, but apps ask for XRGB8888 (kmscube hardcodes it),
  * so they are offered under both names: libEGL duplicates a config whose
- * alternative visual differs. libgbm reports the real layout of the buffers,
- * so that the framebuffers get the right format.
+ * alternative visual differs. The GBM backend reports the real layout of the
+ * buffers (nvwsi_drm_format()), so that framebuffers get the right format.
  */
 static const struct {
 	uint32_t color_format;
@@ -383,6 +330,21 @@ static const struct {
 	{ 0x20105314, DRM_FORMAT_ARGB8888, DRM_FORMAT_ABGR8888 }, /* RGBA */
 	{ 0x101a880a, DRM_FORMAT_RGB565, DRM_FORMAT_RGB565 },
 };
+
+/* The DRM format of buffers of an EGL colour format, 0 if unknown. */
+uint32_t nvwsi_drm_format(uint32_t color_format)
+{
+	switch (color_format) {
+	case 0x201a5314:
+		return DRM_FORMAT_XBGR8888;
+	case 0x20105314:
+		return DRM_FORMAT_ABGR8888;
+	case 0x101a880a:
+		return DRM_FORMAT_RGB565;
+	default:
+		return 0;
+	}
+}
 
 /*
  * Called for each window capable config; sets its EGL_NATIVE_VISUAL_ID and,
