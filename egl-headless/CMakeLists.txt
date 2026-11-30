@@ -27,3 +27,12 @@ target_link_libraries(egl-headless PRIVATE
 target_link_options(egl-headless PRIVATE "-Wl,-rpath-link,${NVIDIA_LIB_DIR}")
 # It runs on the device, a RUNPATH into this machine's tree is useless there.
 set_target_properties(egl-headless PROPERTIES SKIP_BUILD_RPATH ON)
+
+# Headless libnvwsi.so replacing the L4T one, which needs NVIDIA's X driver.
+# Deployed to its own directory, ahead of the blobs in LD_LIBRARY_PATH.
+add_library(nvwsi SHARED nvwsi-null/nvwsi.c)
+target_compile_options(nvwsi PRIVATE -Wall -Wextra -fvisibility=hidden)
+set_target_properties(nvwsi PROPERTIES
+    OUTPUT_NAME nvwsi
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/nvwsi-null"
+    SKIP_BUILD_RPATH ON)

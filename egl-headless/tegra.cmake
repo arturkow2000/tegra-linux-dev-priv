@@ -14,3 +14,4 @@ set(CMAKE_C_COMPILER "${TEGRA_TRIPLE}-clang")
 set(CMAKE_C_FLAGS_INIT "-mcpu=cortex-a9 -mfpu=vfpv3-d16 -mfloat-abi=hard")
 # The clang toolchain links libunwind even into C programs that don't use it.
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-Wl,--as-needed")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-Wl,--as-needed")
