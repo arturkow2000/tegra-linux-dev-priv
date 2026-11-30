@@ -40,6 +40,7 @@ struct nvmap_create_handle {
 		__u32 key;	/* ClaimPreservedHandle */
 		__u32 id;	/* FromId */
 		__u32 size;	/* CreateHandle */
+		__s32 fd;	/* Share */
 	};
 	__u32 handle;
 };
@@ -107,5 +108,7 @@ struct nvmap_cache_op {
 #define NVMAP_IOC_UNPIN_MULT	_IOW(NVMAP_IOC_MAGIC, 11, struct nvmap_pin_handle)
 #define NVMAP_IOC_CACHE		_IOW(NVMAP_IOC_MAGIC, 12, struct nvmap_cache_op)
 #define NVMAP_IOC_GET_ID	_IOWR(NVMAP_IOC_MAGIC, 13, struct nvmap_create_handle)
+/* not in R16, from later downstream: exports a handle as a dma-buf fd */
+#define NVMAP_IOC_SHARE		_IOWR(NVMAP_IOC_MAGIC, 14, struct nvmap_create_handle)
 
 #endif

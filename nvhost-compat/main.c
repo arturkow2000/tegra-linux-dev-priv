@@ -44,3 +44,4 @@ module_exit(nvhost_compat_exit);
 
 MODULE_DESCRIPTION("nvhost/nvmap compatibility layer for Tegra");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");

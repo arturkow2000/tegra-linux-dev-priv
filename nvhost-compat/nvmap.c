@@ -12,10 +12,12 @@
  * returned by NVMAP_IOC_GET_ID is the handle itself, like downstream.
  */
 
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/host1x.h>
+#include <linux/iosys-map.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -385,6 +387,124 @@ static int nvmap_ioctl_get_id(struct nvmap_client *c, void __user *uarg)
 	mutex_unlock(&c->lock);
 
 	return copy_to_user(uarg, &op, sizeof(op)) ? -EFAULT : 0;
+}
+
+/*
+ * dma-buf export, for scanout by Tegra DRM. The buffer is contiguous and
+ * write-combined everywhere, so there is no cache to maintain.
+ */
+static struct sg_table *nvmap_dmabuf_map(struct dma_buf_attachment *attach,
+					 enum dma_data_direction dir)
+{
+	struct nvmap_handle *h = attach->dmabuf->priv;
+	struct sg_table *sgt;
+	int err;
+
+	sgt = kzalloc_obj(*sgt);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+
+	err = dma_get_sgtable(nvmap_dev(), sgt, h->vaddr, h->iova, h->size);
+	if (err)
+		goto free;
+
+	err = dma_map_sgtable(attach->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
+	if (err)
+		goto free_table;
+
+	return sgt;
+
+free_table:
+	sg_free_table(sgt);
+free:
+	kfree(sgt);
+	return ERR_PTR(err);
+}
+
+static void nvmap_dmabuf_unmap(struct dma_buf_attachment *attach,
+			       struct sg_table *sgt,
+			       enum dma_data_direction dir)
+{
+	dma_unmap_sgtable(attach->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static void nvmap_dmabuf_release(struct dma_buf *buf)
+{
+	nvmap_handle_put(buf->priv);
+}
+
+static int nvmap_dmabuf_mmap(struct dma_buf *buf, struct vm_area_struct *vma)
+{
+	struct nvmap_handle *h = buf->priv;
+
+	return dma_mmap_wc(nvmap_dev(), vma, h->vaddr, h->iova, h->size);
+}
+
+static int nvmap_dmabuf_vmap(struct dma_buf *buf, struct iosys_map *map)
+{
+	struct nvmap_handle *h = buf->priv;
+
+	iosys_map_set_vaddr(map, h->vaddr);
+	return 0;
+}
+
+static const struct dma_buf_ops nvmap_dmabuf_ops = {
+	.map_dma_buf = nvmap_dmabuf_map,
+	.unmap_dma_buf = nvmap_dmabuf_unmap,
+	.release = nvmap_dmabuf_release,
+	.mmap = nvmap_dmabuf_mmap,
+	.vmap = nvmap_dmabuf_vmap,
+};
+
+/*
+ * Exports an allocated handle the client holds as a dma-buf, returning its
+ * fd. Each call makes a new dma-buf, holding a reference to the handle.
+ */
+static int nvmap_ioctl_share(struct nvmap_client *c, void __user *uarg)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(info);
+	struct nvmap_create_handle op;
+	struct nvmap_handle *h;
+	struct dma_buf *buf;
+	int fd;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	h = nvmap_client_handle(c, op.handle);
+	if (!h)
+		return -EINVAL;
+	if (!nvmap_vaddr(h)) {
+		nvmap_handle_put(h);
+		return -EINVAL;
+	}
+
+	info.ops = &nvmap_dmabuf_ops;
+	info.size = h->size;
+	info.flags = O_RDWR;
+	info.priv = h;
+	buf = dma_buf_export(&info);
+	if (IS_ERR(buf)) {
+		nvmap_handle_put(h);
+		return PTR_ERR(buf);
+	}
+
+	/* from here, the dma-buf owns the handle reference */
+	fd = dma_buf_fd(buf, O_CLOEXEC);
+	if (fd < 0) {
+		dma_buf_put(buf);
+		return fd;
+	}
+
+	op.fd = fd;
+	if (copy_to_user(uarg, &op, sizeof(op))) {
+		/* the fd is installed, userspace can still close it */
+		return -EFAULT;
+	}
+
+	return 0;
 }
 
 /* Heaps a handle can be reported to come from, in order of preference. */
@@ -778,6 +898,8 @@ static long nvmap_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return nvmap_ioctl_cache(c, uarg);
 	case NVMAP_IOC_GET_ID:
 		return nvmap_ioctl_get_id(c, uarg);
+	case NVMAP_IOC_SHARE:
+		return nvmap_ioctl_share(c, uarg);
 	default:
 		pr_warn_ratelimited("nvmap: %s: unknown ioctl %#x\n",
 				    current->comm, cmd);
