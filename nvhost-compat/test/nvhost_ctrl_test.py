@@ -6,6 +6,7 @@ import errno
 import fcntl
 import os
 import struct
+import threading
 import time
 
 def _ioc(dir_, nr, size):
@@ -13,6 +14,7 @@ def _ioc(dir_, nr, size):
 
 W, R = 1, 2
 SYNCPT_READ = _ioc(R | W, 1, 8)
+SYNCPT_INCR = _ioc(W, 2, 4)
 SYNCPT_WAIT = _ioc(W, 3, 12)
 SYNCPT_WAITEX = _ioc(R | W, 6, 16)
 CHANNEL_GET_SYNCPOINTS = _ioc(R, 2, 4)
@@ -64,6 +66,35 @@ e = err_of(lambda: ioctl(ctrl, SYNCPT_WAIT, "IIi", sp, val + 1, 0))
 check("wait poll", e == errno.EAGAIN, f"errno {e}")
 e = err_of(lambda: ioctl(ctrl, SYNCPT_WAITEX, "IIiI", 0xffff, 0, 0, 0))
 check("waitex invalid id", e == errno.EINVAL)
+
+# gr2d's second syncpoint is client managed, like downstream's 2D_1
+gr2d = os.open("/dev/nvhost-gr2d", os.O_RDWR)
+mask2d = ioctl(gr2d, CHANNEL_GET_SYNCPOINTS, "I", 0)[0]
+sp1 = mask2d.bit_length() - 1
+print(f"gr2d syncpoints {mask2d:#x}, incrementing {sp1}")
+v0 = read(sp1)
+ioctl(ctrl, SYNCPT_INCR, "I", sp1)
+check("incr", read(sp1) == v0 + 1, f"{v0} -> {read(sp1)}")
+
+# an increment wakes a waiter
+res = {}
+def waiter():
+    try:
+        res["v"] = ioctl(ctrl, SYNCPT_WAITEX, "IIiI", sp1, v0 + 2, 2000, 0)[3]
+    except OSError as e:
+        res["e"] = e.errno
+th = threading.Thread(target=waiter)
+th.start()
+time.sleep(0.1)
+ioctl(ctrl, SYNCPT_INCR, "I", sp1)
+th.join()
+check("incr wakes waitex", res.get("v") == v0 + 2, str(res))
+
+# other syncpoints can't be incremented
+e = err_of(lambda: ioctl(ctrl, SYNCPT_INCR, "I", 0))
+check("incr foreign syncpoint", e == errno.EINVAL, f"errno {e}")
+e = err_of(lambda: ioctl(ctrl, SYNCPT_INCR, "I", 0xffff))
+check("incr invalid id", e == errno.EINVAL, f"errno {e}")
 
 print("FAIL" if failed else "PASS")
 raise SystemExit(failed != 0)

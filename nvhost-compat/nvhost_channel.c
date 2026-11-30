@@ -43,8 +43,9 @@ struct nvhost_channel_dev {
 	struct miscdevice misc;
 	const struct of_device_id *engine;	/* the Tegra DRM client */
 	/*
-	 * The 2D blobs want a second syncpoint, like downstream's 2D_1. It is
-	 * allocated at the first open and kept until the module is unloaded.
+	 * The 2D blobs want a second syncpoint, like downstream's 2D_1, which
+	 * is client managed: userspace increments it from the CPU and the
+	 * kernel doesn't track its value.
 	 */
 	bool want_syncpt1;
 	/*
@@ -134,7 +135,8 @@ nvhost_channel_syncpt_get(struct nvhost_channel_dev *dev)
 	}
 
 	if (dev->want_syncpt1 && !dev->syncpt1) {
-		dev->syncpt1 = host1x_syncpt_request(client, 0);
+		dev->syncpt1 = host1x_syncpt_request(client,
+						     HOST1X_SYNCPT_CLIENT_MANAGED);
 		if (!dev->syncpt1) {
 			sp = ERR_PTR(-EBUSY);
 			goto unlock;
@@ -708,6 +710,33 @@ static struct nvhost_channel_dev nvhost_channels[] = {
 		.engine = nvhost_gr3d_match,
 	},
 };
+
+/*
+ * Returns the syncpoint with the given ID if it belongs to a channel that has
+ * been opened, and whether it is client managed, without a reference: the
+ * syncpoints are kept until the module is unloaded.
+ */
+struct host1x_syncpt *nvhost_channel_find_syncpt(u32 id, bool *client_managed)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(nvhost_channels); i++) {
+		struct nvhost_channel_dev *dev = &nvhost_channels[i];
+		struct host1x_client *client = READ_ONCE(dev->client);
+		struct host1x_syncpt *sp1 = READ_ONCE(dev->syncpt1);
+
+		if (client && id == host1x_syncpt_id(client->syncpts[0])) {
+			*client_managed = false;
+			return client->syncpts[0];
+		}
+		if (sp1 && id == host1x_syncpt_id(sp1)) {
+			*client_managed = true;
+			return sp1;
+		}
+	}
+
+	return NULL;
+}
 
 int nvhost_channel_init(void)
 {

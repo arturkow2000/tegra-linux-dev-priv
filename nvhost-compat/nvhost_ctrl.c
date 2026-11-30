@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * /dev/nvhost-ctrl: syncpoints, module mutexes and register access for the
- * L4T blobs, on top of host1x. Implemented so far: GET_VERSION, SYNCPT_READ,
- * SYNCPT_WAIT and SYNCPT_WAITEX, the rest are stubs.
+ * L4T blobs, on top of host1x. Implemented so far: GET_VERSION and the
+ * SYNCPT_* ioctls, the rest are stubs.
  */
 
 #include <linux/fs.h>
@@ -83,6 +83,30 @@ static int nvhost_ctrl_syncpt_waitex(struct nvhost_ctrl_ctx *ctx,
 	return host1x_syncpt_wait(sp, args->thresh, timeout, &args->value);
 }
 
+/*
+ * Increments a syncpoint from the CPU. Downstream allowed any syncpoint, only
+ * allow the channels' ones so that a client can't complete another engine's
+ * or the display's fences. Like downstream, the tracked max follows only for
+ * client managed syncpoints.
+ */
+static int nvhost_ctrl_syncpt_incr(struct nvhost_ctrl_syncpt_incr_args *args)
+{
+	struct host1x_syncpt *sp;
+	bool client_managed;
+
+	sp = nvhost_channel_find_syncpt(args->id, &client_managed);
+	if (!sp) {
+		pr_warn_ratelimited("nvhost-ctrl: %s: can't increment syncpoint %u\n",
+				    current->comm, args->id);
+		return -EINVAL;
+	}
+
+	if (client_managed)
+		host1x_syncpt_incr_max(sp, 1);
+
+	return host1x_syncpt_incr(sp);
+}
+
 static long nvhost_ctrl_ioctl(struct file *filp, unsigned int cmd,
 			      unsigned long arg)
 {
@@ -100,13 +124,15 @@ static long nvhost_ctrl_ioctl(struct file *filp, unsigned int cmd,
 		return -EFAULT;
 
 	switch (cmd) {
-	case NVHOST_IOCTL_CTRL_SYNCPT_INCR:
 	case NVHOST_IOCTL_CTRL_MODULE_MUTEX:
 	case NVHOST_IOCTL_CTRL_MODULE_REGRDWR:
 		err = nvhost_ctrl_stub(cmd);
 		break;
 	case NVHOST_IOCTL_CTRL_SYNCPT_READ:
 		err = nvhost_ctrl_syncpt_read(ctx, (void *)buf);
+		break;
+	case NVHOST_IOCTL_CTRL_SYNCPT_INCR:
+		err = nvhost_ctrl_syncpt_incr((void *)buf);
 		break;
 	case NVHOST_IOCTL_CTRL_SYNCPT_WAIT:
 	case NVHOST_IOCTL_CTRL_SYNCPT_WAITEX:
