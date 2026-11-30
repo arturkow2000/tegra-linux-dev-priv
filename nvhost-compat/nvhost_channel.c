@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * /dev/nvhost-gr2d and /dev/nvhost-gr3d: per-engine channels for the L4T
- * blobs. Each node is backed by the Tegra DRM client of its engine and uses
- * that client's syncpoint, which all users of the node share, like the static
- * per-engine syncpoints downstream.
+ * blobs. Each node submits to its engine through the Tegra DRM client, on a
+ * channel and syncpoints of its own that all users of the node share, like
+ * the static per-engine syncpoints downstream.
  *
  * A submit is a SUBMIT_EXT ioctl with the header, then write()s with the
  * cmdbufs, relocs, waitchks and (V2) reloc shifts it announced, then FLUSH.
@@ -50,12 +50,13 @@ struct nvhost_channel_dev {
 	bool want_syncpt1;
 	/*
 	 * Set at the first open, under the engine's device_lock, and kept until
-	 * the module is unloaded. The channel is our own, the Tegra DRM ones
-	 * aren't reachable.
+	 * the module is unloaded. The Tegra DRM channel isn't reachable, and its
+	 * syncpoint may have wait base 0, which the blobs take for none.
 	 */
-	struct host1x_syncpt *syncpt1;
 	struct host1x_client *client;
 	struct host1x_channel *channel;
+	struct host1x_syncpt *syncpt;		/* with a wait base */
+	struct host1x_syncpt *syncpt1;
 };
 
 /*
@@ -78,7 +79,6 @@ struct nvhost_submit {
 /* One per open file */
 struct nvhost_channel_ctx {
 	struct nvhost_channel_dev *dev;
-	struct host1x_syncpt *syncpt;
 	struct mutex lock;		/* protects the fields below */
 	struct file *nvmap;		/* /dev/nvmap file of the client */
 	struct nvhost_submit *submit;	/* NULL if none started */
@@ -91,64 +91,88 @@ static const char *nvhost_channel_name(struct file *filp)
 	return ctx->dev->misc.name;
 }
 
-/*
- * Returns a reference to the syncpoint of the engine's Tegra DRM client, and
- * sets up the engine's channel and second syncpoint at the first open. gr2d
- * and gr3d set their struct host1x_client, the first member of their driver
- * data, as the driver data, and request the syncpoint when Tegra DRM binds.
- */
+/* Requests the engine's syncpoint, which must not get wait base 0. */
 static struct host1x_syncpt *
-nvhost_channel_syncpt_get(struct nvhost_channel_dev *dev)
+nvhost_channel_request_syncpt(struct nvhost_channel_dev *dev,
+			      struct host1x_client *client)
 {
-	struct host1x_syncpt *sp = ERR_PTR(-ENODEV);
+	struct host1x_syncpt *sp;
+
+	sp = host1x_syncpt_request(client, HOST1X_SYNCPT_HAS_BASE);
+	if (!sp)
+		return NULL;
+
+	/* the 2D DDK takes base 0 for none, downstream never handed it out */
+	if (!host1x_syncpt_base_id(host1x_syncpt_get_base(sp))) {
+		pr_warn("%s: got wait base 0\n", dev->misc.name);
+		host1x_syncpt_put(sp);
+		return NULL;
+	}
+
+	return sp;
+}
+
+/*
+ * Sets up the engine's channel and syncpoints at the first open. The
+ * syncpoint with the wait base is requested first, so that it has the lower
+ * ID. gr2d and gr3d set their struct host1x_client, the first member of their
+ * driver data, as the driver data, and request their own syncpoint when
+ * Tegra DRM binds, which is used to tell that it did.
+ */
+static int nvhost_channel_setup(struct nvhost_channel_dev *dev)
+{
 	struct platform_device *pdev;
 	struct host1x_client *client;
+	struct host1x_syncpt *sp;
 	struct device_node *np;
+	int err = -ENODEV;
 
 	np = of_find_matching_node(NULL, dev->engine);
 	if (!np)
-		return sp;
+		return err;
 
 	pdev = of_find_device_by_node(np);
 	of_node_put(np);
 	if (!pdev)
-		return sp;
+		return err;
 
 	device_lock(&pdev->dev);
 	client = platform_get_drvdata(pdev);
 	if (!client || !client->num_syncpts || !client->syncpts[0])
 		goto unlock;
 
-	if (dev->client && dev->client != client) {
-		/* Tegra DRM was rebound, which isn't handled */
-		sp = ERR_PTR(-ENODEV);
+	/* Tegra DRM was rebound, which isn't handled */
+	if (dev->client && dev->client != client)
 		goto unlock;
-	}
 
+	err = -EBUSY;
 	if (!dev->channel) {
 		dev->channel = host1x_channel_request(client);
-		if (!dev->channel) {
-			sp = ERR_PTR(-EBUSY);
+		if (!dev->channel)
 			goto unlock;
-		}
 		dev->client = client;
 	}
 
-	if (dev->want_syncpt1 && !dev->syncpt1) {
-		dev->syncpt1 = host1x_syncpt_request(client,
-						     HOST1X_SYNCPT_CLIENT_MANAGED);
-		if (!dev->syncpt1) {
-			sp = ERR_PTR(-EBUSY);
+	if (!dev->syncpt) {
+		sp = nvhost_channel_request_syncpt(dev, client);
+		if (!sp)
 			goto unlock;
-		}
+		WRITE_ONCE(dev->syncpt, sp);
 	}
 
-	sp = host1x_syncpt_get(client->syncpts[0]);
+	if (dev->want_syncpt1 && !dev->syncpt1) {
+		sp = host1x_syncpt_request(client, HOST1X_SYNCPT_CLIENT_MANAGED);
+		if (!sp)
+			goto unlock;
+		WRITE_ONCE(dev->syncpt1, sp);
+	}
+
+	err = 0;
 unlock:
 	device_unlock(&pdev->dev);
 
 	put_device(&pdev->dev);
-	return sp;
+	return err;
 }
 
 static int nvhost_channel_stub(struct file *filp, unsigned int cmd)
@@ -207,7 +231,7 @@ static bool nvhost_channel_owns_syncpt(struct nvhost_channel_ctx *ctx, u32 id)
 {
 	struct host1x_syncpt *sp1 = ctx->dev->syncpt1;
 
-	return id == host1x_syncpt_id(ctx->syncpt) ||
+	return id == host1x_syncpt_id(ctx->dev->syncpt) ||
 	       (sp1 && id == host1x_syncpt_id(sp1));
 }
 
@@ -279,7 +303,7 @@ static int nvhost_channel_get_syncpoints(struct nvhost_channel_ctx *ctx,
 					 struct nvhost_get_param_args *args)
 {
 	struct host1x_syncpt *sp1 = ctx->dev->syncpt1;
-	u32 id = host1x_syncpt_id(ctx->syncpt);
+	u32 id = host1x_syncpt_id(ctx->dev->syncpt);
 	u32 id1 = sp1 ? host1x_syncpt_id(sp1) : 0;
 
 	/* the ABI is a 32-bit mask, enough for Tegra20 and Tegra30 */
@@ -288,7 +312,7 @@ static int nvhost_channel_get_syncpoints(struct nvhost_channel_ctx *ctx,
 
 	/*
 	 * The blobs take the lowest bit as the first syncpoint, which must be
-	 * the client's own: host1x synchronizes its wait base for every job.
+	 * the one with the wait base: host1x synchronizes it for every job.
 	 */
 	if (sp1 && id1 < id) {
 		pr_warn_ratelimited("%s: syncpoint %u is below %u\n",
@@ -301,13 +325,13 @@ static int nvhost_channel_get_syncpoints(struct nvhost_channel_ctx *ctx,
 }
 
 /*
- * gr2d and gr3d request their syncpoint with a wait base, which host1x loads
- * with the syncpoint's max at the start of every job, as downstream does.
+ * host1x loads the wait base with the syncpoint's max at the start of every
+ * job, as downstream does.
  */
 static int nvhost_channel_get_waitbases(struct nvhost_channel_ctx *ctx,
 					struct nvhost_get_param_args *args)
 {
-	struct host1x_syncpt_base *base = host1x_syncpt_get_base(ctx->syncpt);
+	struct host1x_syncpt_base *base = host1x_syncpt_get_base(ctx->dev->syncpt);
 
 	args->value = base ? BIT(host1x_syncpt_base_id(base)) : 0;
 	return 0;
@@ -342,8 +366,8 @@ static int nvhost_channel_flush(struct nvhost_channel_ctx *ctx,
 	hdr = &submit->hdr;
 
 	/* SUBMIT_EXT only accepted the channel's own syncpoints */
-	sp = hdr->syncpt_id == host1x_syncpt_id(ctx->syncpt) ?
-	     ctx->syncpt : dev->syncpt1;
+	sp = hdr->syncpt_id == host1x_syncpt_id(dev->syncpt) ?
+	     dev->syncpt : dev->syncpt1;
 
 	job = host1x_job_alloc(dev->channel, hdr->num_cmdbufs, hdr->num_relocs,
 			       true);
@@ -621,19 +645,15 @@ static int nvhost_channel_open(struct inode *inode, struct file *filp)
 	struct nvhost_channel_dev *dev =
 		container_of(filp->private_data, struct nvhost_channel_dev, misc);
 	struct nvhost_channel_ctx *ctx;
-	struct host1x_syncpt *sp;
-
 	int err;
 
-	sp = nvhost_channel_syncpt_get(dev);
-	if (IS_ERR(sp))
-		return PTR_ERR(sp);
+	err = nvhost_channel_setup(dev);
+	if (err)
+		return err;
 
 	ctx = kzalloc_obj(*ctx);
-	if (!ctx) {
-		err = -ENOMEM;
-		goto put_syncpt;
-	}
+	if (!ctx)
+		return -ENOMEM;
 
 	/* keep the engine powered while the channel is open, like Tegra DRM */
 	err = pm_runtime_resume_and_get(dev->client->dev);
@@ -641,7 +661,6 @@ static int nvhost_channel_open(struct inode *inode, struct file *filp)
 		goto free;
 
 	ctx->dev = dev;
-	ctx->syncpt = sp;
 	mutex_init(&ctx->lock);
 	filp->private_data = ctx;
 
@@ -649,8 +668,6 @@ static int nvhost_channel_open(struct inode *inode, struct file *filp)
 
 free:
 	kfree(ctx);
-put_syncpt:
-	host1x_syncpt_put(sp);
 	return err;
 }
 
@@ -662,7 +679,6 @@ static int nvhost_channel_release(struct inode *inode, struct file *filp)
 	if (ctx->nvmap)
 		fput(ctx->nvmap);
 	pm_runtime_put(ctx->dev->client->dev);
-	host1x_syncpt_put(ctx->syncpt);
 	mutex_destroy(&ctx->lock);
 	kfree(ctx);
 
@@ -722,12 +738,12 @@ struct host1x_syncpt *nvhost_channel_find_syncpt(u32 id, bool *client_managed)
 
 	for (i = 0; i < ARRAY_SIZE(nvhost_channels); i++) {
 		struct nvhost_channel_dev *dev = &nvhost_channels[i];
-		struct host1x_client *client = READ_ONCE(dev->client);
+		struct host1x_syncpt *sp = READ_ONCE(dev->syncpt);
 		struct host1x_syncpt *sp1 = READ_ONCE(dev->syncpt1);
 
-		if (client && id == host1x_syncpt_id(client->syncpts[0])) {
+		if (sp && id == host1x_syncpt_id(sp)) {
 			*client_managed = false;
-			return client->syncpts[0];
+			return sp;
 		}
 		if (sp1 && id == host1x_syncpt_id(sp1)) {
 			*client_managed = true;
@@ -764,6 +780,8 @@ void nvhost_channel_exit(void)
 		misc_deregister(&nvhost_channels[i].misc);
 		if (nvhost_channels[i].syncpt1)
 			host1x_syncpt_put(nvhost_channels[i].syncpt1);
+		if (nvhost_channels[i].syncpt)
+			host1x_syncpt_put(nvhost_channels[i].syncpt);
 		if (nvhost_channels[i].channel)
 			host1x_channel_put(nvhost_channels[i].channel);
 	}
