@@ -2,11 +2,15 @@
 #ifndef NVHOST_COMPAT_H
 #define NVHOST_COMPAT_H
 
+#include <linux/types.h>
+
 struct file;
+struct host1x_bo;
 
 int nvmap_init(void);
 void nvmap_exit(void);
 struct file *nvmap_fget(int fd);
+struct host1x_bo *nvmap_bo_get(struct file *nvmap, u32 id, size_t *size);
 int nvhost_ctrl_init(void);
 void nvhost_ctrl_exit(void);
 int nvhost_channel_init(void);

@@ -7,8 +7,11 @@
  *
  * A submit is a SUBMIT_EXT ioctl with the header, then write()s with the
  * cmdbufs, relocs, waitchks and (V2) reloc shifts it announced, then FLUSH.
- * Implemented so far: SET_NVMAP_FD, GET_SYNCPOINTS, GET_WAITBASES, SUBMIT_EXT
- * and write(); the other ioctls are stubs.
+ * Implemented so far: SET_NVMAP_FD, GET_SYNCPOINTS, GET_WAITBASES, SUBMIT_EXT,
+ * write() and FLUSH; the other ioctls are stubs.
+ *
+ * Jobs skip the host1x firewall, like downstream nvhost had none: whoever can
+ * open a channel can make the engine access any memory it can address.
  */
 
 #include <linux/file.h>
@@ -19,12 +22,19 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
 #include "nvhost_compat.h"
 #include "nvhost_abi.h"
+
+/* the most words a single CDMA gather can fetch */
+#define NVHOST_GATHER_MAX_WORDS 16383
+
+/* downstream's CONFIG_TEGRA_GRHOST_DEFAULT_TIMEOUT, in ms */
+#define NVHOST_JOB_TIMEOUT 10000
 
 /* the largest argument, the ioctl numbers encode the sizes */
 #define NVHOST_CHANNEL_MAX_ARG_SIZE sizeof(struct nvhost_submit_hdr_ext)
@@ -37,7 +47,14 @@ struct nvhost_channel_dev {
 	 * allocated at the first open and kept until the module is unloaded.
 	 */
 	bool want_syncpt1;
-	struct host1x_syncpt *syncpt1;		/* under the engine's device_lock */
+	/*
+	 * Set at the first open, under the engine's device_lock, and kept until
+	 * the module is unloaded. The channel is our own, the Tegra DRM ones
+	 * aren't reachable.
+	 */
+	struct host1x_syncpt *syncpt1;
+	struct host1x_client *client;
+	struct host1x_channel *channel;
 };
 
 /*
@@ -75,9 +92,9 @@ static const char *nvhost_channel_name(struct file *filp)
 
 /*
  * Returns a reference to the syncpoint of the engine's Tegra DRM client, and
- * allocates the second syncpoint if the engine needs one. gr2d and gr3d set
- * their struct host1x_client, the first member of their driver data, as the
- * driver data, and request the syncpoint when Tegra DRM binds.
+ * sets up the engine's channel and second syncpoint at the first open. gr2d
+ * and gr3d set their struct host1x_client, the first member of their driver
+ * data, as the driver data, and request the syncpoint when Tegra DRM binds.
  */
 static struct host1x_syncpt *
 nvhost_channel_syncpt_get(struct nvhost_channel_dev *dev)
@@ -100,6 +117,21 @@ nvhost_channel_syncpt_get(struct nvhost_channel_dev *dev)
 	client = platform_get_drvdata(pdev);
 	if (!client || !client->num_syncpts || !client->syncpts[0])
 		goto unlock;
+
+	if (dev->client && dev->client != client) {
+		/* Tegra DRM was rebound, which isn't handled */
+		sp = ERR_PTR(-ENODEV);
+		goto unlock;
+	}
+
+	if (!dev->channel) {
+		dev->channel = host1x_channel_request(client);
+		if (!dev->channel) {
+			sp = ERR_PTR(-EBUSY);
+			goto unlock;
+		}
+		dev->client = client;
+	}
 
 	if (dev->want_syncpt1 && !dev->syncpt1) {
 		dev->syncpt1 = host1x_syncpt_request(client, 0);
@@ -279,6 +311,160 @@ static int nvhost_channel_get_waitbases(struct nvhost_channel_ctx *ctx,
 	return 0;
 }
 
+/*
+ * Builds a host1x job from the received submit and queues it. Returns the
+ * syncpoint value the job ends at as the fence. Waitchks are ignored: they
+ * only turned waits for expired thresholds into no-ops, which the waits are
+ * anyway.
+ */
+static int nvhost_channel_flush(struct nvhost_channel_ctx *ctx,
+				struct nvhost_get_param_args *args)
+{
+	struct nvhost_channel_dev *dev = ctx->dev;
+	struct nvhost_submit *submit = ctx->submit;
+	struct nvhost_submit_hdr_ext *hdr;
+	struct host1x_syncpt *sp;
+	struct host1x_bo **refs;
+	struct host1x_job *job;
+	unsigned int num_refs = 0;
+	unsigned int i;
+	size_t size;
+	int err;
+
+	if (!submit || nvhost_submit_pending(submit)) {
+		pr_warn_ratelimited("%s: %s: flush out of sync\n",
+				    dev->misc.name, current->comm);
+		err = -EFAULT;
+		goto reset;
+	}
+	hdr = &submit->hdr;
+
+	/* SUBMIT_EXT only accepted the channel's own syncpoints */
+	sp = hdr->syncpt_id == host1x_syncpt_id(ctx->syncpt) ?
+	     ctx->syncpt : dev->syncpt1;
+
+	job = host1x_job_alloc(dev->channel, hdr->num_cmdbufs, hdr->num_relocs,
+			       true);
+	if (!job) {
+		err = -ENOMEM;
+		goto reset;
+	}
+
+	job->client = dev->client;
+	job->class = dev->client->class;
+	job->serialize = true;
+	job->syncpt_recovery = true;
+	job->syncpt = host1x_syncpt_get(sp);	/* dropped with the job */
+	job->syncpt_incrs = hdr->syncpt_incrs;
+	job->timeout = NVHOST_JOB_TIMEOUT;
+	job->num_relocs = hdr->num_relocs;
+
+	/* references to the buffers until the job holds its own */
+	refs = kvmalloc_array(size_add(hdr->num_cmdbufs,
+				       size_mul(2, hdr->num_relocs)),
+			      sizeof(*refs), GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+	if (!refs) {
+		err = -ENOMEM;
+		goto put_job;
+	}
+
+	for (i = 0; i < hdr->num_cmdbufs; i++) {
+		struct nvhost_cmdbuf *cmdbuf = &submit->cmdbufs[i];
+		struct host1x_bo *bo;
+		u64 end;
+
+		if (cmdbuf->words > NVHOST_GATHER_MAX_WORDS) {
+			err = -EINVAL;
+			goto put_refs;
+		}
+
+		bo = nvmap_bo_get(ctx->nvmap, cmdbuf->mem, &size);
+		if (IS_ERR(bo)) {
+			err = PTR_ERR(bo);
+			goto put_refs;
+		}
+		refs[num_refs++] = bo;
+
+		end = (u64)cmdbuf->offset + (u64)cmdbuf->words * sizeof(u32);
+		if (cmdbuf->offset & 3 || end > size) {
+			err = -EINVAL;
+			goto put_refs;
+		}
+
+		host1x_job_add_gather(job, bo, cmdbuf->words, cmdbuf->offset);
+	}
+
+	for (i = 0; i < hdr->num_relocs; i++) {
+		struct nvhost_reloc *reloc = &submit->relocs[i];
+		struct host1x_reloc *out = &job->relocs[i];
+		struct host1x_bo *bo;
+
+		bo = nvmap_bo_get(ctx->nvmap, reloc->cmdbuf_mem, &size);
+		if (IS_ERR(bo)) {
+			err = PTR_ERR(bo);
+			goto put_refs;
+		}
+		refs[num_refs++] = bo;
+
+		/* host1x patches the word in place */
+		if (reloc->cmdbuf_offset & 3 || reloc->cmdbuf_offset >= size) {
+			err = -EINVAL;
+			goto put_refs;
+		}
+		out->cmdbuf.bo = bo;
+		out->cmdbuf.offset = reloc->cmdbuf_offset;
+
+		bo = nvmap_bo_get(ctx->nvmap, reloc->target, &size);
+		if (IS_ERR(bo)) {
+			err = PTR_ERR(bo);
+			goto put_refs;
+		}
+		refs[num_refs++] = bo;
+
+		if (reloc->target_offset >= size) {
+			err = -EINVAL;
+			goto put_refs;
+		}
+		out->target.bo = bo;
+		out->target.offset = reloc->target_offset;
+
+		out->shift = submit->num_relocshifts ?
+			     submit->relocshifts[i].shift : 0;
+		if (out->shift >= 32) {
+			err = -EINVAL;
+			goto put_refs;
+		}
+
+		/* nvhost had no direction, the engine may do either */
+		out->flags = HOST1X_RELOC_READ | HOST1X_RELOC_WRITE;
+	}
+
+	err = host1x_job_pin(job, dev->client->dev);
+	if (err)
+		goto put_refs;
+
+	err = host1x_job_submit(job);
+	if (err) {
+		host1x_job_unpin(job);
+		goto put_refs;
+	}
+
+	args->value = job->syncpt_end;
+	pr_debug("%s: %s: flushed, fence %u\n", dev->misc.name,
+		 current->comm, job->syncpt_end);
+
+put_refs:
+	while (num_refs--)
+		host1x_bo_put(refs[num_refs]);
+	kvfree(refs);
+put_job:
+	host1x_job_put(job);
+reset:
+	/* the submit is consumed whether it worked or not */
+	nvhost_channel_submit_reset(ctx);
+	return err;
+}
+
 static long nvhost_channel_ioctl(struct file *filp, unsigned int cmd,
 				 unsigned long arg)
 {
@@ -298,7 +484,6 @@ static long nvhost_channel_ioctl(struct file *filp, unsigned int cmd,
 	mutex_lock(&ctx->lock);
 
 	switch (cmd) {
-	case NVHOST_IOCTL_CHANNEL_FLUSH:
 	case NVHOST_IOCTL_CHANNEL_GET_MODMUTEXES:
 	case NVHOST_IOCTL_CHANNEL_NULL_KICKOFF:
 	case NVHOST_IOCTL_CHANNEL_READ_3D_REG:
@@ -320,6 +505,9 @@ static long nvhost_channel_ioctl(struct file *filp, unsigned int cmd,
 		break;
 	case NVHOST_IOCTL_CHANNEL_SUBMIT_EXT:
 		err = nvhost_channel_submit_ext(ctx, (void *)buf);
+		break;
+	case NVHOST_IOCTL_CHANNEL_FLUSH:
+		err = nvhost_channel_flush(ctx, (void *)buf);
 		break;
 	default:
 		pr_warn_ratelimited("%s: %s: unknown ioctl %#x\n",
@@ -433,15 +621,22 @@ static int nvhost_channel_open(struct inode *inode, struct file *filp)
 	struct nvhost_channel_ctx *ctx;
 	struct host1x_syncpt *sp;
 
+	int err;
+
 	sp = nvhost_channel_syncpt_get(dev);
 	if (IS_ERR(sp))
 		return PTR_ERR(sp);
 
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx) {
-		host1x_syncpt_put(sp);
-		return -ENOMEM;
+		err = -ENOMEM;
+		goto put_syncpt;
 	}
+
+	/* keep the engine powered while the channel is open, like Tegra DRM */
+	err = pm_runtime_resume_and_get(dev->client->dev);
+	if (err)
+		goto free;
 
 	ctx->dev = dev;
 	ctx->syncpt = sp;
@@ -449,6 +644,12 @@ static int nvhost_channel_open(struct inode *inode, struct file *filp)
 	filp->private_data = ctx;
 
 	return 0;
+
+free:
+	kfree(ctx);
+put_syncpt:
+	host1x_syncpt_put(sp);
+	return err;
 }
 
 static int nvhost_channel_release(struct inode *inode, struct file *filp)
@@ -458,6 +659,7 @@ static int nvhost_channel_release(struct inode *inode, struct file *filp)
 	nvhost_submit_free(ctx->submit);
 	if (ctx->nvmap)
 		fput(ctx->nvmap);
+	pm_runtime_put(ctx->dev->client->dev);
 	host1x_syncpt_put(ctx->syncpt);
 	mutex_destroy(&ctx->lock);
 	kfree(ctx);
@@ -533,5 +735,7 @@ void nvhost_channel_exit(void)
 		misc_deregister(&nvhost_channels[i].misc);
 		if (nvhost_channels[i].syncpt1)
 			host1x_syncpt_put(nvhost_channels[i].syncpt1);
+		if (nvhost_channels[i].channel)
+			host1x_channel_put(nvhost_channels[i].channel);
 	}
 }

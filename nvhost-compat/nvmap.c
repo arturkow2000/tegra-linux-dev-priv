@@ -15,6 +15,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/host1x.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -31,6 +32,7 @@ struct nvmap_client;
 
 struct nvmap_handle {
 	struct kref kref;
+	struct host1x_bo bo;		/* for host1x jobs, shares kref */
 	u32 id;
 	size_t size;			/* page aligned */
 	u32 orig_size;			/* as requested */
@@ -101,6 +103,99 @@ static void nvmap_handle_put(struct nvmap_handle *h)
 {
 	kref_put(&h->kref, nvmap_handle_release);
 }
+
+static struct nvmap_handle *nvmap_bo_handle(struct host1x_bo *bo)
+{
+	return container_of(bo, struct nvmap_handle, bo);
+}
+
+static struct host1x_bo *nvmap_bo_get_ref(struct host1x_bo *bo)
+{
+	kref_get(&nvmap_bo_handle(bo)->kref);
+	return bo;
+}
+
+static void nvmap_bo_put(struct host1x_bo *bo)
+{
+	nvmap_handle_put(nvmap_bo_handle(bo));
+}
+
+/* Only allocated handles are handed to host1x, see nvmap_bo_get(). */
+static struct host1x_bo_mapping *nvmap_bo_pin(struct device *dev,
+					      struct host1x_bo *bo,
+					      enum dma_data_direction dir)
+{
+	struct nvmap_handle *h = nvmap_bo_handle(bo);
+	struct host1x_bo_mapping *map;
+	int err;
+
+	map = kzalloc_obj(*map);
+	if (!map)
+		return ERR_PTR(-ENOMEM);
+
+	kref_init(&map->ref);
+	map->bo = bo;
+	map->direction = dir;
+	map->dev = dev;
+
+	map->sgt = kzalloc_obj(*map->sgt);
+	if (!map->sgt) {
+		err = -ENOMEM;
+		goto free;
+	}
+
+	/* the buffer belongs to the nvmap device, map it for dev */
+	err = dma_get_sgtable(nvmap_dev(), map->sgt, nvmap_vaddr(h), h->iova,
+			      h->size);
+	if (err)
+		goto free;
+
+	/* write-combined everywhere, there is no cache to maintain */
+	err = dma_map_sgtable(dev, map->sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
+	if (err)
+		goto free_table;
+
+	map->phys = sg_dma_address(map->sgt->sgl);
+	map->chunks = map->sgt->nents;
+	map->size = h->size;
+
+	return map;
+
+free_table:
+	sg_free_table(map->sgt);
+free:
+	kfree(map->sgt);
+	kfree(map);
+	return ERR_PTR(err);
+}
+
+static void nvmap_bo_unpin(struct host1x_bo_mapping *map)
+{
+	dma_unmap_sgtable(map->dev, map->sgt, map->direction,
+			  DMA_ATTR_SKIP_CPU_SYNC);
+	sg_free_table(map->sgt);
+	kfree(map->sgt);
+	kfree(map);
+}
+
+/* host1x patches relocations through this, the mapping is write-combined */
+static void *nvmap_bo_mmap(struct host1x_bo *bo)
+{
+	return nvmap_vaddr(nvmap_bo_handle(bo));
+}
+
+static void nvmap_bo_munmap(struct host1x_bo *bo, void *addr)
+{
+}
+
+static const struct host1x_bo_ops nvmap_bo_ops = {
+	.get = nvmap_bo_get_ref,
+	.put = nvmap_bo_put,
+	.pin = nvmap_bo_pin,
+	.unpin = nvmap_bo_unpin,
+	.mmap = nvmap_bo_mmap,
+	.munmap = nvmap_bo_munmap,
+};
 
 /* Returns a new reference to a handle the client holds a reference to. */
 static struct nvmap_handle *nvmap_client_handle(struct nvmap_client *c, u32 id)
@@ -200,6 +295,7 @@ static int nvmap_ioctl_create(struct nvmap_client *c, void __user *uarg)
 		return -ENOMEM;
 
 	kref_init(&h->kref);
+	host1x_bo_init(&h->bo, &nvmap_bo_ops);
 	mutex_init(&h->lock);
 	atomic_set(&h->pins, 0);
 	h->size = size;
@@ -790,6 +886,26 @@ struct file *nvmap_fget(int fd)
 	}
 
 	return f;
+}
+
+/*
+ * Returns a reference to an allocated handle the client of the /dev/nvmap
+ * file holds, as a host1x buffer object, and its size.
+ */
+struct host1x_bo *nvmap_bo_get(struct file *nvmap, u32 id, size_t *size)
+{
+	struct nvmap_handle *h = nvmap_client_handle(nvmap->private_data, id);
+
+	if (!h)
+		return ERR_PTR(-EINVAL);
+
+	if (!nvmap_vaddr(h)) {
+		nvmap_handle_put(h);
+		return ERR_PTR(-EINVAL);
+	}
+
+	*size = h->size;
+	return &h->bo;
 }
 
 static struct miscdevice nvmap_misc = {
