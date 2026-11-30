@@ -3,15 +3,19 @@
  * /dev/nvhost-gr2d and /dev/nvhost-gr3d: per-engine channels for the L4T
  * blobs. Each node is backed by the Tegra DRM client of its engine and uses
  * that client's syncpoint, which all users of the node share, like the static
- * per-engine syncpoints downstream. Only SET_NVMAP_FD, GET_SYNCPOINTS and
- * GET_WAITBASES are implemented so far, the other ioctls and the write()
- * submit interface are stubs.
+ * per-engine syncpoints downstream.
+ *
+ * A submit is a SUBMIT_EXT ioctl with the header, then write()s with the
+ * cmdbufs, relocs, waitchks and (V2) reloc shifts it announced, then FLUSH.
+ * Implemented so far: SET_NVMAP_FD, GET_SYNCPOINTS, GET_WAITBASES and
+ * SUBMIT_EXT; the other ioctls and write() are stubs.
  */
 
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/host1x.h>
 #include <linux/miscdevice.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -36,11 +40,30 @@ struct nvhost_channel_dev {
 	struct host1x_syncpt *syncpt1;		/* under the engine's device_lock */
 };
 
+/*
+ * A submit being received. The arrays are sized by the header and the counts
+ * say how many entries write() has filled.
+ */
+struct nvhost_submit {
+	struct nvhost_submit_hdr_ext hdr;
+	u32 num_relocshifts;		/* expected, V2 only */
+	struct nvhost_cmdbuf *cmdbufs;
+	struct nvhost_reloc *relocs;
+	struct nvhost_waitchk *waitchks;
+	struct nvhost_reloc_shift *relocshifts;
+	u32 cmdbufs_done;
+	u32 relocs_done;
+	u32 waitchks_done;
+	u32 relocshifts_done;
+};
+
 /* One per open file */
 struct nvhost_channel_ctx {
 	struct nvhost_channel_dev *dev;
 	struct host1x_syncpt *syncpt;
+	struct mutex lock;		/* protects the fields below */
 	struct file *nvmap;		/* /dev/nvmap file of the client */
+	struct nvhost_submit *submit;	/* NULL if none started */
 };
 
 static const char *nvhost_channel_name(struct file *filp)
@@ -111,10 +134,110 @@ static int nvhost_channel_set_nvmap_fd(struct nvhost_channel_ctx *ctx,
 		return PTR_ERR(f);
 
 	/* replaces the previous one, like downstream */
-	f = xchg(&ctx->nvmap, f);
-	if (f)
-		fput(f);
+	if (ctx->nvmap)
+		fput(ctx->nvmap);
+	ctx->nvmap = f;
 
+	return 0;
+}
+
+static void nvhost_submit_free(struct nvhost_submit *submit)
+{
+	if (!submit)
+		return;
+
+	kvfree(submit->cmdbufs);
+	kvfree(submit->relocs);
+	kvfree(submit->waitchks);
+	kvfree(submit->relocshifts);
+	kfree(submit);
+}
+
+static void nvhost_channel_submit_reset(struct nvhost_channel_ctx *ctx)
+{
+	nvhost_submit_free(ctx->submit);
+	ctx->submit = NULL;
+}
+
+/* true if write() hasn't delivered everything the header announced */
+static bool nvhost_submit_pending(const struct nvhost_submit *submit)
+{
+	return submit &&
+	       (submit->cmdbufs_done < submit->hdr.num_cmdbufs ||
+		submit->relocs_done < submit->hdr.num_relocs ||
+		submit->waitchks_done < submit->hdr.num_waitchks ||
+		submit->relocshifts_done < submit->num_relocshifts);
+}
+
+static bool nvhost_channel_owns_syncpt(struct nvhost_channel_ctx *ctx, u32 id)
+{
+	struct host1x_syncpt *sp1 = ctx->dev->syncpt1;
+
+	return id == host1x_syncpt_id(ctx->syncpt) ||
+	       (sp1 && id == host1x_syncpt_id(sp1));
+}
+
+static int nvhost_channel_submit_ext(struct nvhost_channel_ctx *ctx,
+				     struct nvhost_submit_hdr_ext *hdr)
+{
+	const char *name = ctx->dev->misc.name;
+	struct nvhost_submit *submit;
+	gfp_t gfp;
+
+	if (nvhost_submit_pending(ctx->submit)) {
+		pr_warn_ratelimited("%s: %s: submit out of sync\n", name,
+				    current->comm);
+		nvhost_channel_submit_reset(ctx);
+		return -EIO;
+	}
+	/* a complete but unflushed submit is replaced, like downstream */
+	nvhost_channel_submit_reset(ctx);
+
+	if (hdr->submit_version > NVHOST_SUBMIT_VERSION_MAX_SUPPORTED)
+		return -EINVAL;
+
+	/*
+	 * Downstream accepted any syncpoint, only allow the channel's own so
+	 * that a client can't advance another engine's fences.
+	 */
+	if (!hdr->num_cmdbufs ||
+	    !nvhost_channel_owns_syncpt(ctx, hdr->syncpt_id))
+		return -EIO;
+
+	if (!ctx->nvmap)
+		return -EFAULT;
+
+	submit = kzalloc_obj(*submit, GFP_KERNEL_ACCOUNT);
+	if (!submit)
+		return -ENOMEM;
+
+	submit->hdr = *hdr;
+	if (hdr->submit_version >= NVHOST_SUBMIT_VERSION_V2)
+		submit->num_relocshifts = hdr->num_relocs;
+
+	/* the counts come from userspace, don't warn when they are absurd */
+	gfp = GFP_KERNEL_ACCOUNT | __GFP_NOWARN;
+	submit->cmdbufs = kvcalloc(hdr->num_cmdbufs, sizeof(*submit->cmdbufs),
+				   gfp);
+	submit->relocs = kvcalloc(hdr->num_relocs, sizeof(*submit->relocs),
+				  gfp);
+	submit->waitchks = kvcalloc(hdr->num_waitchks,
+				    sizeof(*submit->waitchks), gfp);
+	submit->relocshifts = kvcalloc(submit->num_relocshifts,
+				       sizeof(*submit->relocshifts), gfp);
+	/* zero-sized arrays come back as ZERO_SIZE_PTR, not NULL */
+	if (!submit->cmdbufs || !submit->relocs || !submit->waitchks ||
+	    !submit->relocshifts) {
+		nvhost_submit_free(submit);
+		return -ENOMEM;
+	}
+
+	pr_debug("%s: %s: submit v%u syncpt %u incrs %u cmdbufs %u relocs %u waitchks %u\n",
+		 name, current->comm, hdr->submit_version, hdr->syncpt_id,
+		 hdr->syncpt_incrs, hdr->num_cmdbufs, hdr->num_relocs,
+		 hdr->num_waitchks);
+
+	ctx->submit = submit;
 	return 0;
 }
 
@@ -172,11 +295,12 @@ static long nvhost_channel_ioctl(struct file *filp, unsigned int cmd,
 	    copy_from_user(buf, uarg, _IOC_SIZE(cmd)))
 		return -EFAULT;
 
+	mutex_lock(&ctx->lock);
+
 	switch (cmd) {
 	case NVHOST_IOCTL_CHANNEL_FLUSH:
 	case NVHOST_IOCTL_CHANNEL_GET_MODMUTEXES:
 	case NVHOST_IOCTL_CHANNEL_NULL_KICKOFF:
-	case NVHOST_IOCTL_CHANNEL_SUBMIT_EXT:
 	case NVHOST_IOCTL_CHANNEL_READ_3D_REG:
 	case NVHOST_IOCTL_CHANNEL_GET_CLK_RATE:
 	case NVHOST_IOCTL_CHANNEL_SET_CLK_RATE:
@@ -194,12 +318,18 @@ static long nvhost_channel_ioctl(struct file *filp, unsigned int cmd,
 	case NVHOST_IOCTL_CHANNEL_GET_WAITBASES:
 		err = nvhost_channel_get_waitbases(ctx, (void *)buf);
 		break;
+	case NVHOST_IOCTL_CHANNEL_SUBMIT_EXT:
+		err = nvhost_channel_submit_ext(ctx, (void *)buf);
+		break;
 	default:
 		pr_warn_ratelimited("%s: %s: unknown ioctl %#x\n",
 				    nvhost_channel_name(filp), current->comm,
 				    cmd);
-		return -ENOTTY;
+		err = -ENOTTY;
+		break;
 	}
+
+	mutex_unlock(&ctx->lock);
 
 	if (!err && (_IOC_DIR(cmd) & _IOC_READ) &&
 	    copy_to_user(uarg, buf, _IOC_SIZE(cmd)))
@@ -237,6 +367,7 @@ static int nvhost_channel_open(struct inode *inode, struct file *filp)
 
 	ctx->dev = dev;
 	ctx->syncpt = sp;
+	mutex_init(&ctx->lock);
 	filp->private_data = ctx;
 
 	return 0;
@@ -246,9 +377,11 @@ static int nvhost_channel_release(struct inode *inode, struct file *filp)
 {
 	struct nvhost_channel_ctx *ctx = filp->private_data;
 
+	nvhost_submit_free(ctx->submit);
 	if (ctx->nvmap)
 		fput(ctx->nvmap);
 	host1x_syncpt_put(ctx->syncpt);
+	mutex_destroy(&ctx->lock);
 	kfree(ctx);
 
 	return 0;

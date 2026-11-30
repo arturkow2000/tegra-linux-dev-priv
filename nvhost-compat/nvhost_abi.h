@@ -33,6 +33,31 @@ struct nvhost_submit_hdr_ext {
 	__u32 pad[5];
 };
 
+/* write() payload, after the header: cmdbufs, relocs, waitchks, shifts (V2) */
+struct nvhost_cmdbuf {
+	__u32 mem;
+	__u32 offset;
+	__u32 words;
+};
+
+struct nvhost_reloc {
+	__u32 cmdbuf_mem;
+	__u32 cmdbuf_offset;
+	__u32 target;
+	__u32 target_offset;
+};
+
+struct nvhost_reloc_shift {
+	__u32 shift;
+};
+
+struct nvhost_waitchk {
+	__u32 mem;
+	__u32 offset;
+	__u32 syncpt_id;
+	__u32 thresh;
+};
+
 struct nvhost_set_nvmap_fd_args {
 	__u32 fd;
 };
