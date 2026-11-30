@@ -8,6 +8,12 @@
  * ignored: the kernel and userspace mappings are always write-combined, which
  * keeps the CPU and the engines coherent without cache maintenance.
  *
+ * Handles can also be made of dma-bufs (NVMAP_IOC_FROM_FD): ours give the
+ * handle they export, others are attached to the nvmap device and must be
+ * contiguous for it. Their kernel mapping is the exporter's vmap, userspace
+ * mappings are write-combined like ours, so they must be too (Tegra DRM's on
+ * Tegra20 are). Engines get them through their own attachments.
+ *
  * Handle values are global IDs (downstream used kernel pointers), so the value
  * returned by NVMAP_IOC_GET_ID is the handle itself, like downstream.
  */
@@ -45,6 +51,12 @@ struct nvmap_handle {
 	atomic_t pins;
 	bool global;			/* may be duplicated by anyone */
 	struct nvmap_client *owner;	/* only compared, never dereferenced */
+
+	/* the backing of an imported dma-buf, set before vaddr is */
+	struct dma_buf *import;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	struct iosys_map vmap;
 };
 
 /* A client's reference to a handle, counting duplicates and pins */
@@ -96,8 +108,15 @@ static void nvmap_handle_release(struct kref *kref)
 	struct nvmap_handle *h = container_of(kref, struct nvmap_handle, kref);
 
 	xa_erase(&nvmap_handles, h->id);
-	if (h->vaddr)
+	if (h->import) {
+		dma_buf_vunmap_unlocked(h->import, &h->vmap);
+		dma_buf_unmap_attachment_unlocked(h->attach, h->sgt,
+						  DMA_BIDIRECTIONAL);
+		dma_buf_detach(h->import, h->attach);
+		dma_buf_put(h->import);
+	} else if (h->vaddr) {
 		dma_free_wc(nvmap_dev(), h->size, h->vaddr, h->iova);
+	}
 	kfree(h);
 }
 
@@ -139,6 +158,25 @@ static struct host1x_bo_mapping *nvmap_bo_pin(struct device *dev,
 	map->bo = bo;
 	map->direction = dir;
 	map->dev = dev;
+	map->size = h->size;
+
+	/* an imported dma-buf, the engine gets an attachment of its own */
+	if (h->import) {
+		map->attach = dma_buf_attach(h->import, dev);
+		if (IS_ERR(map->attach)) {
+			err = PTR_ERR(map->attach);
+			goto free;
+		}
+		map->sgt = dma_buf_map_attachment_unlocked(map->attach, dir);
+		if (IS_ERR(map->sgt)) {
+			err = PTR_ERR(map->sgt);
+			dma_buf_detach(h->import, map->attach);
+			goto free;
+		}
+		map->phys = sg_dma_address(map->sgt->sgl);
+		map->chunks = map->sgt->nents;
+		return map;
+	}
 
 	map->sgt = kzalloc_obj(*map->sgt);
 	if (!map->sgt) {
@@ -150,7 +188,7 @@ static struct host1x_bo_mapping *nvmap_bo_pin(struct device *dev,
 	err = dma_get_sgtable(nvmap_dev(), map->sgt, nvmap_vaddr(h), h->iova,
 			      h->size);
 	if (err)
-		goto free;
+		goto free_sgt;
 
 	/* write-combined everywhere, there is no cache to maintain */
 	err = dma_map_sgtable(dev, map->sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
@@ -159,20 +197,28 @@ static struct host1x_bo_mapping *nvmap_bo_pin(struct device *dev,
 
 	map->phys = sg_dma_address(map->sgt->sgl);
 	map->chunks = map->sgt->nents;
-	map->size = h->size;
 
 	return map;
 
 free_table:
 	sg_free_table(map->sgt);
-free:
+free_sgt:
 	kfree(map->sgt);
+free:
 	kfree(map);
 	return ERR_PTR(err);
 }
 
 static void nvmap_bo_unpin(struct host1x_bo_mapping *map)
 {
+	if (map->attach) {
+		dma_buf_unmap_attachment_unlocked(map->attach, map->sgt,
+						  map->direction);
+		dma_buf_detach(map->attach->dmabuf, map->attach);
+		kfree(map);
+		return;
+	}
+
 	dma_unmap_sgtable(map->dev, map->sgt, map->direction,
 			  DMA_ATTR_SKIP_CPU_SYNC);
 	sg_free_table(map->sgt);
@@ -278,6 +324,34 @@ static void nvmap_free_id(struct nvmap_client *c, u32 id)
 	nvmap_drop_ref(c, ref);
 }
 
+/* A new, unallocated handle owned by c, with its ID. */
+static struct nvmap_handle *nvmap_handle_new(struct nvmap_client *c,
+					     size_t size, u32 orig_size)
+{
+	struct nvmap_handle *h;
+	int err;
+
+	h = kzalloc_obj(*h);
+	if (!h)
+		return ERR_PTR(-ENOMEM);
+
+	kref_init(&h->kref);
+	host1x_bo_init(&h->bo, &nvmap_bo_ops);
+	mutex_init(&h->lock);
+	atomic_set(&h->pins, 0);
+	h->size = size;
+	h->orig_size = orig_size;
+	h->owner = c;
+
+	err = xa_alloc(&nvmap_handles, &h->id, h, xa_limit_32b, GFP_KERNEL);
+	if (err) {
+		kfree(h);
+		return ERR_PTR(err);
+	}
+
+	return h;
+}
+
 static int nvmap_ioctl_create(struct nvmap_client *c, void __user *uarg)
 {
 	struct nvmap_create_handle op;
@@ -292,23 +366,9 @@ static int nvmap_ioctl_create(struct nvmap_client *c, void __user *uarg)
 	if (!size)
 		return -EINVAL;
 
-	h = kzalloc_obj(*h);
-	if (!h)
-		return -ENOMEM;
-
-	kref_init(&h->kref);
-	host1x_bo_init(&h->bo, &nvmap_bo_ops);
-	mutex_init(&h->lock);
-	atomic_set(&h->pins, 0);
-	h->size = size;
-	h->orig_size = op.size;
-	h->owner = c;
-
-	err = xa_alloc(&nvmap_handles, &h->id, h, xa_limit_32b, GFP_KERNEL);
-	if (err) {
-		kfree(h);
-		return err;
-	}
+	h = nvmap_handle_new(c, size, op.size);
+	if (IS_ERR(h))
+		return PTR_ERR(h);
 
 	op.handle = h->id;
 	err = nvmap_add_ref(c, h);
@@ -481,6 +541,14 @@ static int nvmap_ioctl_share(struct nvmap_client *c, void __user *uarg)
 		return -EINVAL;
 	}
 
+	/* an imported one is shared as it came */
+	if (h->import) {
+		buf = h->import;
+		get_dma_buf(buf);
+		nvmap_handle_put(h);
+		goto install;
+	}
+
 	info.ops = &nvmap_dmabuf_ops;
 	info.size = h->size;
 	info.flags = O_RDWR;
@@ -492,6 +560,7 @@ static int nvmap_ioctl_share(struct nvmap_client *c, void __user *uarg)
 	}
 
 	/* from here, the dma-buf owns the handle reference */
+install:
 	fd = dma_buf_fd(buf, O_CLOEXEC);
 	if (fd < 0) {
 		dma_buf_put(buf);
@@ -505,6 +574,126 @@ static int nvmap_ioctl_share(struct nvmap_client *c, void __user *uarg)
 	}
 
 	return 0;
+}
+
+/* The DMA range of an attachment, if it is a single one. */
+static int nvmap_sgt_contiguous(struct sg_table *sgt, dma_addr_t *addr)
+{
+	struct scatterlist *sg;
+	dma_addr_t next = 0;
+	unsigned int i;
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		if (i && sg_dma_address(sg) != next)
+			return 0;
+		next = sg_dma_address(sg) + sg_dma_len(sg);
+	}
+	*addr = sg_dma_address(sgt->sgl);
+	return 1;
+}
+
+/* Makes h the handle of a foreign dma-buf, see the top of the file. */
+static int nvmap_handle_import(struct nvmap_handle *h, struct dma_buf *buf)
+{
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	dma_addr_t iova;
+	int err;
+
+	attach = dma_buf_attach(buf, nvmap_dev());
+	if (IS_ERR(attach))
+		return PTR_ERR(attach);
+
+	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(sgt)) {
+		err = PTR_ERR(sgt);
+		goto detach;
+	}
+	err = -EINVAL;
+	if (!nvmap_sgt_contiguous(sgt, &iova) || !sg_page(sgt->sgl))
+		goto unmap;
+
+	err = dma_buf_vmap_unlocked(buf, &h->vmap);
+	if (err)
+		goto unmap;
+	if (h->vmap.is_iomem) {
+		err = -EINVAL;
+		goto vunmap;
+	}
+
+	get_dma_buf(buf);
+	h->import = buf;
+	h->attach = attach;
+	h->sgt = sgt;
+	h->iova = iova;
+	h->heap = NVMAP_HEAP_CARVEOUT_GENERIC;
+	/* publish the backing before vaddr, see nvmap_vaddr() */
+	smp_store_release(&h->vaddr, h->vmap.vaddr);
+	return 0;
+
+vunmap:
+	dma_buf_vunmap_unlocked(buf, &h->vmap);
+unmap:
+	dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+detach:
+	dma_buf_detach(buf, attach);
+	return err;
+}
+
+/*
+ * Gives the client a handle of a dma-buf: the one it was exported from for
+ * ours, a new one otherwise. Holding the fd is the permission.
+ */
+static int nvmap_ioctl_from_fd(struct nvmap_client *c, void __user *uarg)
+{
+	struct nvmap_create_handle op;
+	struct nvmap_handle *h;
+	struct dma_buf *buf;
+	int err;
+
+	if (copy_from_user(&op, uarg, sizeof(op)))
+		return -EFAULT;
+
+	buf = dma_buf_get(op.fd);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	if (buf->ops == &nvmap_dmabuf_ops) {
+		h = buf->priv;
+		kref_get(&h->kref);
+	} else if (!buf->size || buf->size & ~PAGE_MASK) {
+		err = -EINVAL;
+		goto put_buf;
+	} else {
+		h = nvmap_handle_new(c, buf->size, buf->size);
+		if (IS_ERR(h)) {
+			err = PTR_ERR(h);
+			goto put_buf;
+		}
+		err = nvmap_handle_import(h, buf);
+		if (err) {
+			nvmap_handle_put(h);
+			goto put_buf;
+		}
+	}
+	dma_buf_put(buf);
+
+	op.handle = h->id;
+	err = nvmap_add_ref(c, h);
+	if (err) {
+		nvmap_handle_put(h);
+		return err;
+	}
+
+	if (copy_to_user(uarg, &op, sizeof(op))) {
+		nvmap_free_id(c, op.handle);
+		return -EFAULT;
+	}
+	return 0;
+
+put_buf:
+	dma_buf_put(buf);
+	return err;
 }
 
 /* Heaps a handle can be reported to come from, in order of preference. */
@@ -616,8 +805,18 @@ static int nvmap_ioctl_mmap(struct nvmap_client *c, void __user *uarg)
 		goto unlock;
 	}
 
-	err = dma_mmap_wc(nvmap_dev(), vma, vaddr + op.offset,
-			  h->iova + op.offset, h->size - op.offset);
+	if (h->import) {
+		/* contiguous, see nvmap_handle_import() */
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+		err = remap_pfn_range(vma, vma->vm_start,
+				      page_to_pfn(sg_page(h->sgt->sgl)) +
+				      (op.offset >> PAGE_SHIFT),
+				      vma->vm_end - vma->vm_start,
+				      vma->vm_page_prot);
+	} else {
+		err = dma_mmap_wc(nvmap_dev(), vma, vaddr + op.offset,
+				  h->iova + op.offset, h->size - op.offset);
+	}
 	if (!err) {
 		/* the mapping keeps the handle alive */
 		priv->h = h;
@@ -900,6 +1099,8 @@ static long nvmap_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return nvmap_ioctl_get_id(c, uarg);
 	case NVMAP_IOC_SHARE:
 		return nvmap_ioctl_share(c, uarg);
+	case NVMAP_IOC_FROM_FD:
+		return nvmap_ioctl_from_fd(c, uarg);
 	default:
 		pr_warn_ratelimited("nvmap: %s: unknown ioctl %#x\n",
 				    current->comm, cmd);

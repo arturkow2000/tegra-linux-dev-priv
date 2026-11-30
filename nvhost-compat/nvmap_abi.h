@@ -110,5 +110,7 @@ struct nvmap_cache_op {
 #define NVMAP_IOC_GET_ID	_IOWR(NVMAP_IOC_MAGIC, 13, struct nvmap_create_handle)
 /* not in R16, from later downstream: exports a handle as a dma-buf fd */
 #define NVMAP_IOC_SHARE		_IOWR(NVMAP_IOC_MAGIC, 14, struct nvmap_create_handle)
+/* not in R16, our own: a handle of a dma-buf fd, in fd, out handle */
+#define NVMAP_IOC_FROM_FD	_IOWR(NVMAP_IOC_MAGIC, 15, struct nvmap_create_handle)
 
 #endif

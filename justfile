@@ -62,19 +62,23 @@ nvhost-load host="":
     scp nvhost-compat/nvhost_compat.ko $"($host):/tmp/"
     ssh $host "rmmod nvhost_compat 2>/dev/null; insmod /tmp/nvhost_compat.ko && dmesg | tail -n 5"
 
-# Build the nvhost-compat ABI test (static, nolibc) and run it on the device
+# Build the nvhost-compat ABI tests (static, nolibc) and run them on the device
 [arg("host", long, help="Device to run on (default: $TEGRA_HOST or root@192.168.0.163)")]
 nvhost-test host="":
     #!/usr/bin/env nu
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_HOST? | default root@192.168.0.163 }
     # nolibc needs the kernel's uapi headers, built in their own directory so
-    # that this can run alongside a kernel build; Tegra 2 has no NEON
+    # that this can run alongside a kernel build; Tegra 2 has no NEON;
+    # -fno-builtin: no printf() to puts() rewrite, nolibc has no puts()
     make -s -C external/linux O=build-headers {{ kernel_common_flags }} headers
-    (clang --target=armv7a-linux-gnueabihf -mcpu=cortex-a9 -mfpu=vfpv3-d16 -Os -static -nostdlib -fno-stack-protector -fuse-ld=lld -Wall
-        -I external/linux/tools/include/nolibc -I external/linux/build-headers/usr/include -include nolibc.h
-        nvhost-compat/test/nvmap_test.c -o nvhost-compat/test/nvmap_test)
-    scp nvhost-compat/test/nvmap_test $"($host):/tmp/"
-    ssh $host /tmp/nvmap_test
+    for t in [ nvmap_test dmabuf_test ] {
+        (clang --target=armv7a-linux-gnueabihf -mcpu=cortex-a9 -mfpu=vfpv3-d16 -Os -static -nostdlib -fno-stack-protector -fno-builtin -fuse-ld=lld -Wall
+            -I external/linux/tools/include/nolibc -I external/linux/build-headers/usr/include -include nolibc.h
+            $"nvhost-compat/test/($t).c" -o $"nvhost-compat/test/($t)")
+    }
+    scp nvhost-compat/test/nvmap_test nvhost-compat/test/dmabuf_test $"($host):/tmp/"
+    let card = ssh $host "ls /dev/dri/card* | head -n 1" | str trim
+    ssh $host $"/tmp/nvmap_test && /tmp/dmabuf_test ($card)"
 
 # The blobs go to ~/l4t/lib on the device, never a system location, with the
 # EGL proxy in ~/l4t/egl and the headless libnvwsi.so in ~/l4t/wsi in front of

@@ -7,3 +7,4 @@ modules.order
 Module.symvers
 test/nvmap_test
 test/scanout_test
+test/dmabuf_test
