@@ -76,16 +76,15 @@ nvhost-test host="":
     scp nvhost-compat/test/nvmap_test $"($host):/tmp/"
     ssh $host /tmp/nvmap_test
 
-# The blobs go to ~/l4t/lib on the device, never a system location.
+# The blobs go to ~/l4t/lib on the device, never a system location, with the
+# headless libnvwsi.so in ~/l4t/wsi in front of them.
 #
-# Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
-[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
-[arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/egl.strace on the device")]
-[arg("app", long, help="Program to run: egl-headless (default) or triangle")]
-egl-test host="" strace="false" app="egl-headless":
+# Build egl-headless and deploy it with the L4T blobs to the device's unprivileged user
+[arg("host", long, help="Device and user to deploy to (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+egl-deploy host="":
     #!/usr/bin/env nu
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
-    let ssh = [ -o IdentitiesOnly=yes -i scripts/maia_ed25519 ]
+    let rsh = "ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519"
     let libs = [ (pwd) external l4t-drivers usr lib ] | path join
     if not ("egl-headless/build/build.ninja" | path exists) {
         (cmake -S egl-headless -B egl-headless/build -G Ninja
@@ -94,13 +93,94 @@ egl-test host="" strace="false" app="egl-headless":
             $"-DNVIDIA_LIB_DIR=($libs)")
     }
     cmake --build egl-headless/build
-    let rsh = ["ssh" ...$ssh] | str join " "
     rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
     rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle $"($host):l4t/"
-    # the headless libnvwsi.so goes in front of the untouched blobs
     rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
+
+# Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/egl.strace on the device")]
+[arg("app", long, help="Program to run: egl-headless (default) or triangle")]
+egl-test host="" strace="false" app="egl-headless": (egl-deploy host)
+    #!/usr/bin/env nu
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
     let wrap = if {{ strace }} { "strace -f -o /tmp/egl.strace " } else { "" }
-    ssh ...$ssh $host $"cd ~/l4t && LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib ($wrap)./{{ app }}"
+    (ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host
+        $"cd ~/l4t && LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib ($wrap)./{{ app }}")
+
+# Links against the device's own libdrm and libgbm, the NVIDIA libEGL and
+# libGLESv2; needs the libdrm and gbm headers from the dev shell.
+#
+# It runs in a new logind session of the user on seat0, started over the root
+# login, which takes the seat (and DRM master) from the compositor; the seat
+# goes back to the previously active session when kmscube exits.
+#
+# Build external/kmscube and run it on the device in a session of its own, with the L4T blobs
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/kmscube.strace on the device")]
+[arg("seconds", long, help="How long to let kmscube run (default: 10)")]
+kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
+    #!/usr/bin/env nu
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
+    let rsh = "ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519"
+    let libs = [ (pwd) external l4t-drivers usr lib ] | path join
+    let build = [ (pwd) external kmscube build-tegra ] | path join
+    let sysroot = [ $build sysroot ] | path join
+    for var in [ KHRONOS_INCLUDE_DIR LIBDRM_INCLUDE_DIR GBM_INCLUDE_DIR ] {
+        if ($env | get -o $var) == null {
+            error make { msg: $"($var) is not set, rebuild the dev container" }
+        }
+    }
+    # link against exactly what runs on the device
+    rsync -aL --mkpath -e $rsh $"($host):/usr/lib/libdrm.so.2" $"($host):/usr/lib/libgbm.so.1" $"($sysroot)/"
+    # configured every time, so that the paths follow dev shell rebuilds
+    do {
+        let tc = [ (pwd) egl-headless tegra.cmake ] | path join
+        # kmscube defines the same globals in several files; CFLAGS adds to
+        # the toolchain's flags where CMAKE_C_FLAGS would replace them
+        with-env { CFLAGS: "-fcommon" } { (cmake -S external/kmscube -B $build -G Ninja
+            $"-DCMAKE_TOOLCHAIN_FILE=($tc)"
+            -DTEGRA_TRIPLE=armv7l-unknown-linux-gnueabihf
+            -DCMAKE_SKIP_RPATH=ON
+            $"-DCMAKE_EXE_LINKER_FLAGS=-Wl,--as-needed -Wl,-rpath-link,($libs) -Wl,-rpath-link,($sysroot)"
+            $"-DLIBDRM_INCLUDE_DIRS=($env.LIBDRM_INCLUDE_DIR)/libdrm;($env.LIBDRM_INCLUDE_DIR)"
+            $"-DDRM_LIBRARY=($sysroot)/libdrm.so.2"
+            $"-DLIBGBM_INCLUDE_DIRS=($env.GBM_INCLUDE_DIR)"
+            $"-DGBM_LIBRARY=($sysroot)/libgbm.so.1"
+            $"-DLIBEGL_INCLUDE_DIRS=($env.KHRONOS_INCLUDE_DIR)"
+            $"-DEGL_LIBRARY=($libs)/libEGL.so.1"
+            $"-DLIBGLES_INCLUDE_DIRS=($env.KHRONOS_INCLUDE_DIR)"
+            $"-DGLES_LIBRARY=($libs)/libGLESv2.so.2"
+            # FindLibM wants a directory with math.h, the compiler finds it anyway
+            $"-DLIBM_INCLUDE_DIRS=($env.KHRONOS_INCLUDE_DIR)"
+            $"-DLIBM_LIBRARIES=(armv7l-unknown-linux-gnueabihf-clang -print-file-name=libm.so)") }
+    }
+    cmake --build $build
+    rsync -a -e $rsh $"($build)/kmscube" $"($host):l4t/"
+    let user = $host | split row "@" | first
+    let root = $env.TEGRA_HOST? | default $"root@($host | split row "@" | last)"
+    let wrap = if {{ strace }} { "strace -f -o /tmp/kmscube.strace " } else { "" }
+    # this kmscube defaults to card0, use the device's card unless told otherwise
+    let args = "{{ args }}"
+    let args = if ($args =~ '(^|\s)(-D|--device)') { $args } else {
+        let card = ssh $root "ls /dev/dri/card* | head -n 1" | str trim
+        $"-D ($card) ($args)"
+    }
+    let script = $"
+        set -u
+        prev=$\(loginctl show-seat seat0 -p ActiveSession --value)
+        trap '[ -n \"$prev\" ] && loginctl activate \"$prev\"' EXIT
+        systemd-run --quiet --wait --pipe --collect --unit=kmscube-session \\
+            --uid=($user) -p PAMName=login -p WorkingDirectory=~ \\
+            -E XDG_SEAT=seat0 -E XDG_SESSION_CLASS=user \\
+            sh -c 'cd l4t && LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib \\
+                exec timeout {{ seconds }} ($wrap)./kmscube ($args)'
+        rc=$?
+        # stopped by the timeout, which is how it ends
+        [ $rc = 124 ] && rc=0
+        exit $rc
+    "
+    $script | ssh $root "sh -s"
 
 # List new patches on a lore list touching given paths (default: linux-tegra, drivers/soc/tegra/pmc.c)
 [positional-arguments]

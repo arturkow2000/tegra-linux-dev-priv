@@ -1,3 +1,6 @@
 [submodule "external/linux"]
 	path = external/linux
 	url = https://github.com/arturkow2000/linux
+[submodule "external/kmscube"]
+	path = external/kmscube
+	url = https://github.com/arturkow2000/kmscube

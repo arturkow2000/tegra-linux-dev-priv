@@ -236,6 +236,10 @@
               # EGL/GLES2 headers for building against the L4T blobs (egl-headless).
               # Headers only, so the build platform's copy is fine.
               KHRONOS_INCLUDE_DIR = "${pkgsMusl.pkgsBuildBuild.libglvnd.dev}/include";
+              # libdrm and gbm headers for building kmscube; it links against
+              # the device's own libraries.
+              LIBDRM_INCLUDE_DIR = "${pkgsMusl.pkgsBuildBuild.libdrm.dev}/include";
+              GBM_INCLUDE_DIR = "${lib.getDev pkgsMusl.pkgsBuildBuild.libgbm}/include";
             };
           packages = [
             # Linux needs unwrapped compiler. Nix wrappers are meant for hosted environments and will completely break the kernel.
