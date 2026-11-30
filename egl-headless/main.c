@@ -2,10 +2,11 @@
 /*
  * Creates a headless GLES2 context, renders into an FBO and checks the result
  * with glReadPixels. Uses EGL_KHR_surfaceless_context when the driver has it,
- * a 1x1 pbuffer otherwise.
+ * a 1x1 pbuffer otherwise or if EGL_HEADLESS_PBUFFER is set.
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <EGL/egl.h>
@@ -180,7 +181,9 @@ int main(void)
 	if (ctx == EGL_NO_CONTEXT)
 		return egl_fail("eglCreateContext");
 
-	if (!has_ext(exts, "EGL_KHR_surfaceless_context")) {
+	/* EGL_HEADLESS_PBUFFER=1 uses a pbuffer even if surfaceless works */
+	if (!has_ext(exts, "EGL_KHR_surfaceless_context") ||
+	    getenv("EGL_HEADLESS_PBUFFER")) {
 		surface = eglCreatePbufferSurface(dpy, config, pbuffer_attrs);
 		if (surface == EGL_NO_SURFACE)
 			return egl_fail("eglCreatePbufferSurface");
