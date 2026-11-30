@@ -16,7 +16,7 @@ foreach(lib libEGL.so.1 libGLESv2.so.2)
 endforeach()
 
 # Programs linked straight against the NVIDIA libEGL and libGLESv2
-foreach(app egl-headless triangle window)
+foreach(app egl-headless triangle window platform)
     add_executable(${app})
     target_include_directories(${app} PRIVATE "${KHRONOS_INCLUDE_DIR}")
     target_compile_options(${app} PRIVATE -Wall -Wextra)
@@ -34,6 +34,7 @@ endforeach()
 target_sources(egl-headless PRIVATE main.c)
 target_sources(triangle PRIVATE triangle.c)
 target_sources(window PRIVATE window.c)
+target_sources(platform PRIVATE platform.c)
 
 # Headless libnvwsi.so replacing the L4T one, which needs NVIDIA's X driver,
 # with a GBM backend for Mesa's libgbm built in. Deployed to their own
@@ -48,6 +49,9 @@ endif()
 if(NOT EXISTS "${LIBDRM_INCLUDE_DIR}/libdrm/drm.h")
     message(FATAL_ERROR "libdrm/drm.h not found, set LIBDRM_INCLUDE_DIR")
 endif()
+
+# platform.c loads libgbm at run time, but needs gbm.h
+target_include_directories(platform PRIVATE "${GBM_INCLUDE_DIR}")
 
 add_library(nvwsi SHARED nvwsi-null/nvwsi.c nvwsi-null/gbm.c)
 target_include_directories(nvwsi PRIVATE
@@ -74,4 +78,16 @@ target_link_options(tegra_gbm PRIVATE "-Wl,-rpath-link,${NVIDIA_LIB_DIR}")
 set_target_properties(tegra_gbm PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/gbm"
+    SKIP_BUILD_RPATH ON)
+
+# libEGL.so.1 proxy in front of the NVIDIA one, adding EGL_EXT_platform_base
+# and the GBM platform. Deployed to its own directory, first in
+# LD_LIBRARY_PATH; it loads the NVIDIA libEGL from ../lib.
+add_library(egl_proxy SHARED egl-proxy/egl.c)
+target_include_directories(egl_proxy PRIVATE "${KHRONOS_INCLUDE_DIR}")
+target_compile_options(egl_proxy PRIVATE -Wall -Wextra -fvisibility=hidden)
+set_target_properties(egl_proxy PROPERTIES
+    OUTPUT_NAME EGL
+    SOVERSION 1
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/egl-proxy"
     SKIP_BUILD_RPATH ON)

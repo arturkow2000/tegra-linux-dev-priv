@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exercises EGL_EXT_platform_base with the GBM platform, as provided by the
+ * EGL proxy: checks the client extensions, gets the display of a GBM device
+ * with eglGetPlatformDisplayEXT(), renders a frame into a GBM surface made a
+ * window with eglCreatePlatformWindowSurfaceEXT() and locks it as the front
+ * buffer. Needs the GBM backend, but no DRM master.
+ *
+ * platform [/dev/dri/cardN]. libgbm is loaded at run time.
+ */
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <gbm.h>
+
+#define W 256
+#define H 256
+
+#ifndef EGL_PLATFORM_GBM_KHR
+#define EGL_PLATFORM_GBM_KHR 0x31D7
+#endif
+
+static struct {
+	struct gbm_device *(*create_device)(int fd);
+	void (*device_destroy)(struct gbm_device *gbm);
+	struct gbm_surface *(*surface_create)(struct gbm_device *gbm,
+					      uint32_t width, uint32_t height,
+					      uint32_t format, uint32_t flags);
+	void (*surface_destroy)(struct gbm_surface *surf);
+	struct gbm_bo *(*lock_front_buffer)(struct gbm_surface *surf);
+	void (*release_buffer)(struct gbm_surface *surf, struct gbm_bo *bo);
+	uint32_t (*bo_get_format)(struct gbm_bo *bo);
+	uint32_t (*bo_get_stride)(struct gbm_bo *bo);
+} gbm;
+
+static int load_gbm(void)
+{
+	void *lib = dlopen("libgbm.so.1", RTLD_NOW);
+
+	if (!lib) {
+		fprintf(stderr, "%s\n", dlerror());
+		return 1;
+	}
+	gbm.create_device = dlsym(lib, "gbm_create_device");
+	gbm.device_destroy = dlsym(lib, "gbm_device_destroy");
+	gbm.surface_create = dlsym(lib, "gbm_surface_create");
+	gbm.surface_destroy = dlsym(lib, "gbm_surface_destroy");
+	gbm.lock_front_buffer = dlsym(lib, "gbm_surface_lock_front_buffer");
+	gbm.release_buffer = dlsym(lib, "gbm_surface_release_buffer");
+	gbm.bo_get_format = dlsym(lib, "gbm_bo_get_format");
+	gbm.bo_get_stride = dlsym(lib, "gbm_bo_get_stride");
+	return !gbm.create_device || !gbm.bo_get_stride;
+}
+
+static int egl_fail(const char *what)
+{
+	fprintf(stderr, "%s failed: EGL error 0x%04x\n", what, eglGetError());
+	return 1;
+}
+
+static int has_ext(const char *list, const char *ext)
+{
+	size_t len = strlen(ext);
+	const char *p = list;
+
+	while (p && (p = strstr(p, ext))) {
+		if ((p == list || p[-1] == ' ') && (p[len] == ' ' || p[len] == '\0'))
+			return 1;
+		p += len;
+	}
+	return 0;
+}
+
+static GLuint program(void)
+{
+	static const char *vs_src =
+		"attribute vec2 pos;\n"
+		"attribute vec3 color;\n"
+		"varying vec3 v_color;\n"
+		"void main() { v_color = color; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+	static const char *fs_src =
+		"precision mediump float;\n"
+		"varying vec3 v_color;\n"
+		"void main() { gl_FragColor = vec4(v_color, 1.0); }\n";
+	GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+	GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
+	GLuint prog = glCreateProgram();
+	GLint ok;
+
+	glShaderSource(vs, 1, &vs_src, NULL);
+	glCompileShader(vs);
+	glShaderSource(fs, 1, &fs_src, NULL);
+	glCompileShader(fs);
+	glAttachShader(prog, vs);
+	glAttachShader(prog, fs);
+	glBindAttribLocation(prog, 0, "pos");
+	glBindAttribLocation(prog, 1, "color");
+	glLinkProgram(prog);
+	glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+	return ok ? prog : 0;
+}
+
+/* Picks the config whose native visual is the GBM format, like kmscube. */
+static int choose_config(EGLDisplay dpy, EGLint visual, EGLConfig *config)
+{
+	static const EGLint attribs[] = {
+		EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+		EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+		EGL_NONE,
+	};
+	EGLConfig configs[64];
+	EGLint n, i, id;
+
+	if (!eglChooseConfig(dpy, attribs, configs, 64, &n))
+		return 1;
+	for (i = 0; i < n; i++) {
+		if (eglGetConfigAttrib(dpy, configs[i], EGL_NATIVE_VISUAL_ID, &id) &&
+		    id == visual) {
+			*config = configs[i];
+			return 0;
+		}
+	}
+	return 1;
+}
+
+int main(int argc, char **argv)
+{
+	static const EGLint context_attrs[] = {
+		EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE,
+	};
+	static const GLfloat verts[] = {
+		 0.0f,  0.8f, 1.0f, 0.0f, 0.0f,
+		-0.8f, -0.8f, 0.0f, 1.0f, 0.0f,
+		 0.8f, -0.8f, 0.0f, 0.0f, 1.0f,
+	};
+	const char *card = argc > 1 ? argv[1] : "/dev/dri/card0";
+	PFNEGLGETPLATFORMDISPLAYEXTPROC get_platform_display;
+	PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC create_platform_window;
+	struct gbm_device *dev;
+	struct gbm_surface *gs;
+	struct gbm_bo *bo;
+	const char *exts;
+	EGLDisplay dpy;
+	EGLSurface surface;
+	EGLContext ctx;
+	EGLConfig config;
+	EGLint major, minor;
+	GLuint prog;
+	int fd;
+
+	exts = eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+	printf("client extensions: %s\n", exts ? exts : "(none)");
+	if (!has_ext(exts, "EGL_EXT_platform_base") ||
+	    !has_ext(exts, "EGL_KHR_platform_gbm")) {
+		fprintf(stderr, "no EGL_EXT_platform_base or EGL_KHR_platform_gbm\n");
+		return 1;
+	}
+	get_platform_display = (PFNEGLGETPLATFORMDISPLAYEXTPROC)
+		eglGetProcAddress("eglGetPlatformDisplayEXT");
+	create_platform_window = (PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC)
+		eglGetProcAddress("eglCreatePlatformWindowSurfaceEXT");
+	if (!get_platform_display || !create_platform_window) {
+		fprintf(stderr, "eglGetProcAddress() failed\n");
+		return 1;
+	}
+
+	/* an unsupported platform must fail */
+	if (get_platform_display(0x31D8 /* X11 */, NULL, NULL) != EGL_NO_DISPLAY ||
+	    eglGetError() != EGL_BAD_PARAMETER) {
+		fprintf(stderr, "unsupported platform not refused\n");
+		return 1;
+	}
+
+	if (load_gbm())
+		return 1;
+	fd = open(card, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		perror(card);
+		return 1;
+	}
+	dev = gbm.create_device(fd);
+	if (!dev) {
+		fprintf(stderr, "gbm_create_device() failed\n");
+		return 1;
+	}
+
+	dpy = get_platform_display(EGL_PLATFORM_GBM_KHR, dev, NULL);
+	if (dpy == EGL_NO_DISPLAY)
+		return egl_fail("eglGetPlatformDisplayEXT");
+	if (!eglInitialize(dpy, &major, &minor))
+		return egl_fail("eglInitialize");
+	printf("EGL %d.%d %s\n", major, minor, eglQueryString(dpy, EGL_VENDOR));
+	if (choose_config(dpy, GBM_FORMAT_XRGB8888, &config)) {
+		fprintf(stderr, "no XRGB8888 config\n");
+		return 1;
+	}
+
+	gs = gbm.surface_create(dev, W, H, GBM_FORMAT_XRGB8888,
+				GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+	if (!gs) {
+		fprintf(stderr, "gbm_surface_create() failed\n");
+		return 1;
+	}
+	surface = create_platform_window(dpy, config, gs, NULL);
+	if (surface == EGL_NO_SURFACE)
+		return egl_fail("eglCreatePlatformWindowSurfaceEXT");
+
+	eglBindAPI(EGL_OPENGL_ES_API);
+	ctx = eglCreateContext(dpy, config, EGL_NO_CONTEXT, context_attrs);
+	if (ctx == EGL_NO_CONTEXT)
+		return egl_fail("eglCreateContext");
+	if (!eglMakeCurrent(dpy, surface, surface, ctx))
+		return egl_fail("eglMakeCurrent");
+
+	prog = program();
+	if (!prog) {
+		fprintf(stderr, "program failed\n");
+		return 1;
+	}
+	glViewport(0, 0, W, H);
+	glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glUseProgram(prog);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(GLfloat), verts);
+	glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(GLfloat),
+			      verts + 2);
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+
+	if (!eglSwapBuffers(dpy, surface))
+		return egl_fail("eglSwapBuffers");
+	bo = gbm.lock_front_buffer(gs);
+	if (!bo) {
+		fprintf(stderr, "gbm_surface_lock_front_buffer() failed\n");
+		return 1;
+	}
+	printf("front buffer %.4s, stride %u\n",
+	       (char *)&(uint32_t){ gbm.bo_get_format(bo) },
+	       gbm.bo_get_stride(bo));
+	gbm.release_buffer(gs, bo);
+
+	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroySurface(dpy, surface);
+	eglDestroyContext(dpy, ctx);
+	eglTerminate(dpy);
+	gbm.surface_destroy(gs);
+	gbm.device_destroy(dev);
+	close(fd);
+	printf("PASS\n");
+	return 0;
+}

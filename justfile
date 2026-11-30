@@ -77,8 +77,8 @@ nvhost-test host="":
     ssh $host /tmp/nvmap_test
 
 # The blobs go to ~/l4t/lib on the device, never a system location, with the
-# headless libnvwsi.so in ~/l4t/wsi in front of them and its GBM backend for
-# Mesa's libgbm in ~/l4t/gbm.
+# EGL proxy in ~/l4t/egl and the headless libnvwsi.so in ~/l4t/wsi in front of
+# them, and its GBM backend for Mesa's libgbm in ~/l4t/gbm.
 #
 # Build egl-headless and deploy it with the L4T blobs to the device's unprivileged user
 [arg("host", long, help="Device and user to deploy to (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
@@ -95,20 +95,25 @@ egl-deploy host="":
     }
     cmake --build egl-headless/build
     rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
-    rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window $"($host):l4t/"
+    rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window egl-headless/build/platform $"($host):l4t/"
+    rsync -a --mkpath -e $rsh egl-headless/build/egl-proxy/libEGL.so.1 $"($host):l4t/egl/"
     rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
     rsync -a --mkpath -e $rsh egl-headless/build/gbm/tegra_gbm.so $"($host):l4t/gbm/"
 
 # Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
 [arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/egl.strace on the device")]
-[arg("app", long, help="Program to run: egl-headless (default), triangle or window")]
+[arg("app", long, help="Program to run: egl-headless (default), triangle, window or platform")]
 egl-test host="" strace="false" app="egl-headless": (egl-deploy host)
     #!/usr/bin/env nu
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
     let wrap = if {{ strace }} { "strace -f -o /tmp/egl.strace " } else { "" }
+    # platform takes the DRM card, the others no arguments
+    let args = if "{{ app }}" == "platform" {
+        ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host "ls /dev/dri/card* | head -n 1" | str trim
+    } else { "" }
     (ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host
-        $"cd ~/l4t && LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib ($wrap)./{{ app }}")
+        $"cd ~/l4t && GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ($wrap)./{{ app }} ($args)")
 
 # Links against the device's own libdrm and libgbm, the NVIDIA libEGL and
 # libGLESv2; needs the libdrm and gbm headers from the dev shell.
@@ -174,7 +179,30 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
     # kmscube quits ("user interrupted!") once stdin is readable, which a pipe
     # from sleep makes it after the given time; timeout in case it hangs
     let limit = {{ seconds }} + 10
-    let cmd = $"cd l4t && sleep {{ seconds }} | ($wsi_env)GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib timeout ($limit) ($wrap)./kmscube ($args)"
+    let cmd = $"cd l4t && sleep {{ seconds }} | ($wsi_env)GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib timeout ($limit) ($wrap)./kmscube ($args)"
+    open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c '($cmd)'"
+
+# A bare labwc (empty config dir, so no autostart or Tambora session setup)
+# with a single foot window; closing it ends the session. It runs in a logind
+# session of its own like kmscube, the main session gets the seat back after.
+# --debug enables labwc's full logging, NVEGL_DEBUG and NVWSI_DEBUG are passed
+# on if set.
+#
+# Run labwc with the wlroots GLES2 renderer on the L4T blobs, in a session of its own
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("debug", long, value="true", help="Run labwc with full logging (-d)")]
+[arg("seconds", long, help="Stop labwc after this many seconds, 0 for no limit (default: 0)")]
+labwc host="" debug="false" seconds="0": (egl-deploy host)
+    #!/usr/bin/env nu
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
+    let user = $host | split row "@" | first
+    let root = $env.TEGRA_HOST? | default $"root@($host | split row "@" | last)"
+    let dbg_env = [ NVEGL_DEBUG NVWSI_DEBUG ] | where { |v| ($env | get -o $v) != null } | each { |v| $"($v)=($env | get $v) " } | str join
+    let flags = if {{ debug }} { "-d" } else { "" }
+    let limit = if {{ seconds }} > 0 { "timeout {{ seconds }} " } else { "" }
+    # foot doesn't use EGL, it gets the plain environment
+    let foot = "env -u LD_LIBRARY_PATH -u GBM_BACKEND -u GBM_BACKENDS_PATH foot"
+    let cmd = $"cd l4t && mkdir -p labwc-empty && ($dbg_env)LIBSEAT_BACKEND=logind WLR_RENDERER=gles2 WLR_BACKENDS=drm,libinput XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=labwc:wlroots GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ($limit)labwc ($flags) -C $HOME/l4t/labwc-empty -S \"($foot)\""
     open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c '($cmd)'"
 
 # Shows an nvmap buffer on the screen through dma-buf export and Tegra DRM, in a
