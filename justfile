@@ -81,7 +81,8 @@ nvhost-test host="":
 # Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
 [arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/egl.strace on the device")]
-egl-test host="" strace="false":
+[arg("app", long, help="Program to run: egl-headless (default) or triangle")]
+egl-test host="" strace="false" app="egl-headless":
     #!/usr/bin/env nu
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
     let ssh = [ -o IdentitiesOnly=yes -i scripts/maia_ed25519 ]
@@ -95,11 +96,11 @@ egl-test host="" strace="false":
     cmake --build egl-headless/build
     let rsh = ["ssh" ...$ssh] | str join " "
     rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
-    rsync -a -e $rsh egl-headless/build/egl-headless $"($host):l4t/"
+    rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle $"($host):l4t/"
     # the headless libnvwsi.so goes in front of the untouched blobs
     rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
     let wrap = if {{ strace }} { "strace -f -o /tmp/egl.strace " } else { "" }
-    ssh ...$ssh $host $"cd ~/l4t && LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib ($wrap)./egl-headless"
+    ssh ...$ssh $host $"cd ~/l4t && LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib ($wrap)./{{ app }}"
 
 # List new patches on a lore list touching given paths (default: linux-tegra, drivers/soc/tegra/pmc.c)
 [positional-arguments]
