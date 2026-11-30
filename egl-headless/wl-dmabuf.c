@@ -45,6 +45,7 @@ static struct {
 	struct wl_surface *surface;
 	struct buffer buffers[2];
 	int configured, closed;
+	int pending;		/* a frame waits for a released buffer */
 	unsigned int frame, frames;
 	struct timespec since;
 } app;
@@ -115,10 +116,14 @@ static const struct xdg_toplevel_listener toplevel_listener = {
 	.close = toplevel_close,
 };
 
+static void redraw(void);
+
 static void buffer_release(void *data, struct wl_buffer *wl)
 {
 	(void)wl;
 	((struct buffer *)data)->busy = 0;
+	if (app.pending)
+		redraw();
 }
 
 static const struct wl_buffer_listener buffer_listener = { buffer_release };
@@ -222,8 +227,10 @@ static void redraw(void)
 
 	if (buf->busy)
 		buf = &app.buffers[!(app.frame & 1)];
+	/* the frame callback may come before the release, which then draws */
+	app.pending = buf->busy;
 	if (buf->busy)
-		return;	/* the next frame callback tries again */
+		return;
 
 	draw(buf, app.frame++);
 	buf->busy = 1;
