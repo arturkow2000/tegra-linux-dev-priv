@@ -3,9 +3,9 @@
  * /dev/nvhost-gr2d and /dev/nvhost-gr3d: per-engine channels for the L4T
  * blobs. Each node is backed by the Tegra DRM client of its engine and uses
  * that client's syncpoint, which all users of the node share, like the static
- * per-engine syncpoints downstream. Only SET_NVMAP_FD and GET_SYNCPOINTS are
- * implemented so far, the other ioctls and the write() submit interface are
- * stubs.
+ * per-engine syncpoints downstream. Only SET_NVMAP_FD, GET_SYNCPOINTS and
+ * GET_WAITBASES are implemented so far, the other ioctls and the write()
+ * submit interface are stubs.
  */
 
 #include <linux/file.h>
@@ -114,6 +114,19 @@ static int nvhost_channel_get_syncpoints(struct nvhost_channel_ctx *ctx,
 	return 0;
 }
 
+/*
+ * gr2d and gr3d request their syncpoint with a wait base, which host1x loads
+ * with the syncpoint's max at the start of every job, as downstream does.
+ */
+static int nvhost_channel_get_waitbases(struct nvhost_channel_ctx *ctx,
+					struct nvhost_get_param_args *args)
+{
+	struct host1x_syncpt_base *base = host1x_syncpt_get_base(ctx->syncpt);
+
+	args->value = base ? BIT(host1x_syncpt_base_id(base)) : 0;
+	return 0;
+}
+
 static long nvhost_channel_ioctl(struct file *filp, unsigned int cmd,
 				 unsigned long arg)
 {
@@ -132,7 +145,6 @@ static long nvhost_channel_ioctl(struct file *filp, unsigned int cmd,
 
 	switch (cmd) {
 	case NVHOST_IOCTL_CHANNEL_FLUSH:
-	case NVHOST_IOCTL_CHANNEL_GET_WAITBASES:
 	case NVHOST_IOCTL_CHANNEL_GET_MODMUTEXES:
 	case NVHOST_IOCTL_CHANNEL_NULL_KICKOFF:
 	case NVHOST_IOCTL_CHANNEL_SUBMIT_EXT:
@@ -149,6 +161,9 @@ static long nvhost_channel_ioctl(struct file *filp, unsigned int cmd,
 		break;
 	case NVHOST_IOCTL_CHANNEL_GET_SYNCPOINTS:
 		err = nvhost_channel_get_syncpoints(ctx, (void *)buf);
+		break;
+	case NVHOST_IOCTL_CHANNEL_GET_WAITBASES:
+		err = nvhost_channel_get_waitbases(ctx, (void *)buf);
 		break;
 	default:
 		pr_warn_ratelimited("%s: %s: unknown ioctl %#x\n",
