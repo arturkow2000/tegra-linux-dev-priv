@@ -106,6 +106,7 @@ egl-deploy host="":
     rsync -a -e $rsh egl-headless/build/wl-dmabuf egl-headless/build/wl-egl egl-headless/nvgl $"($host):l4t/"
     rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
     rsync -a --mkpath -e $rsh egl-headless/build/gbm/tegra_gbm.so $"($host):l4t/gbm/"
+    rsync -a --mkpath -e $rsh egl-headless/build/nvhook/libnvhook.so $"($host):l4t/nvhook/"
 
 # Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
@@ -121,6 +122,17 @@ egl-test host="" strace="false" app="egl-headless": (egl-deploy host)
     } else { "" }
     (ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host
         $"cd ~/l4t && GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ($wrap)./{{ app }} ($args)")
+
+# Run egl-headless with the NVIDIA blobs and nvhook (built into the EGL proxy), which must block their /dev/nvmap and /dev/nvhost-* opens
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+nvhook-test host="": (egl-deploy host)
+    #!/usr/bin/env nu
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
+    let out = ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host "cd ~/l4t && GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ./egl-headless 2>&1" | complete
+    print $out.stdout
+    if not ($out.stdout | str contains "nvhook: open(") {
+        error make { msg: "nvhook did not intercept any open" }
+    }
 
 # Links against the device's own libdrm and libgbm, the NVIDIA libEGL and
 # libGLESv2; needs the libdrm and gbm headers from the dev shell.

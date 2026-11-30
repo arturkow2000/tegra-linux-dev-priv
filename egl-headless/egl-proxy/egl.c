@@ -33,6 +33,8 @@
 #define _GNU_SOURCE
 
 #include <dlfcn.h>
+
+void nvhook_install(void);
 #include <libgen.h>
 #include <limits.h>
 #include <pthread.h>
@@ -108,6 +110,8 @@ static void *real_sym(const char *name)
 				path ? path : "", dlerror());
 			abort();
 		}
+		/* it pulled in libnvrm, keep it off /dev/nvmap and /dev/nvhost-* */
+		nvhook_install();
 		TRACE("(%s): NVIDIA libEGL %s", name, path);
 	}
 

@@ -86,7 +86,7 @@ set_target_properties(tegra_gbm PROPERTIES
 # libEGL.so.1 proxy in front of the NVIDIA one, adding EGL_EXT_platform_base
 # and the GBM platform. Deployed to its own directory, first in
 # LD_LIBRARY_PATH; it loads the NVIDIA libEGL from ../lib.
-add_library(egl_proxy SHARED egl-proxy/egl.c)
+add_library(egl_proxy SHARED egl-proxy/egl.c nvhook/nvhook.c)
 target_include_directories(egl_proxy PRIVATE "${KHRONOS_INCLUDE_DIR}")
 target_compile_options(egl_proxy PRIVATE -Wall -Wextra -fvisibility=hidden)
 set_target_properties(egl_proxy PROPERTIES
@@ -167,3 +167,9 @@ else()
     target_link_libraries(nvwsi PRIVATE "${WAYLAND_CLIENT_LIBRARY}")
     target_link_options(nvwsi PRIVATE "-Wl,-rpath-link,${CMAKE_BINARY_DIR}/sysroot")
 endif()
+
+# Hooks open() of libnvrm and libnvrm_graphics, see nvhook/nvhook.c
+add_library(nvhook SHARED nvhook/nvhook.c)
+target_compile_options(nvhook PRIVATE -Wall -Wextra -fvisibility=hidden)
+set_target_properties(nvhook PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/nvhook" SKIP_BUILD_RPATH ON)
