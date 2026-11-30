@@ -68,9 +68,9 @@ nvhost-test host="":
     #!/usr/bin/env nu
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_HOST? | default root@192.168.0.163 }
     # nolibc needs the kernel's uapi headers, built in their own directory so
-    # that this can run alongside a kernel build
+    # that this can run alongside a kernel build; Tegra 2 has no NEON
     make -s -C external/linux O=build-headers {{ kernel_common_flags }} headers
-    (clang --target=armv7a-linux-gnueabihf -Os -static -nostdlib -fno-stack-protector -fuse-ld=lld -Wall
+    (clang --target=armv7a-linux-gnueabihf -mcpu=cortex-a9 -mfpu=vfpv3-d16 -Os -static -nostdlib -fno-stack-protector -fuse-ld=lld -Wall
         -I external/linux/tools/include/nolibc -I external/linux/build-headers/usr/include -include nolibc.h
         nvhost-compat/test/nvmap_test.c -o nvhost-compat/test/nvmap_test)
     scp nvhost-compat/test/nvmap_test $"($host):/tmp/"
@@ -113,7 +113,8 @@ egl-test host="" strace="false" app="egl-headless": (egl-deploy host)
 #
 # It runs in a new logind session of the user on seat0, started over the root
 # login, which takes the seat (and DRM master) from the compositor; the seat
-# goes back to the previously active session when kmscube exits.
+# goes back to the previously active session when kmscube exits. See
+# scripts/run-in-seat-session.sh.
 #
 # Build external/kmscube and run it on the device in a session of its own, with the L4T blobs
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
@@ -166,21 +167,30 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
         let card = ssh $root "ls /dev/dri/card* | head -n 1" | str trim
         $"-D ($card) ($args)"
     }
-    let script = $"
-        set -u
-        prev=$\(loginctl show-seat seat0 -p ActiveSession --value)
-        trap '[ -n \"$prev\" ] && loginctl activate \"$prev\"' EXIT
-        systemd-run --quiet --wait --pipe --collect --unit=kmscube-session \\
-            --uid=($user) -p PAMName=login -p WorkingDirectory=~ \\
-            -E XDG_SEAT=seat0 -E XDG_SESSION_CLASS=user \\
-            sh -c 'cd l4t && LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib \\
-                exec timeout {{ seconds }} ($wrap)./kmscube ($args)'
-        rc=$?
-        # stopped by the timeout, which is how it ends
-        [ $rc = 124 ] && rc=0
-        exit $rc
-    "
-    $script | ssh $root "sh -s"
+    # stopped by the timeout, which is how it ends
+    let cmd = $"cd l4t && LD_LIBRARY_PATH=$HOME/l4t/wsi:$HOME/l4t/lib timeout {{ seconds }} ($wrap)./kmscube ($args); rc=$?; [ $rc = 124 ] && exit 0; exit $rc"
+    open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c '($cmd)'"
+
+# Shows an nvmap buffer on the screen through dma-buf export and Tegra DRM, in a
+# logind session of its own like kmscube.
+#
+# Build the nvmap scanout test (static, nolibc) and run it on the device
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("seconds", long, help="How long to show the buffer (default: 5)")]
+nvhost-scanout host="" seconds="5":
+    #!/usr/bin/env nu
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
+    let user = $host | split row "@" | first
+    let root = $env.TEGRA_HOST? | default $"root@($host | split row "@" | last)"
+    make -s -C external/linux O=build-headers {{ kernel_common_flags }} headers
+    # -fno-builtin: no printf() to puts() rewrite, nolibc has no puts();
+    # Tegra 2 has no NEON
+    (clang --target=armv7a-linux-gnueabihf -mcpu=cortex-a9 -mfpu=vfpv3-d16 -Os -static -nostdlib -fno-stack-protector -fno-builtin -fuse-ld=lld -Wall
+        -I external/linux/tools/include/nolibc -I external/linux/build-headers/usr/include -include nolibc.h
+        nvhost-compat/test/scanout_test.c -o nvhost-compat/test/scanout_test)
+    rsync -a --mkpath -e "ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519" nvhost-compat/test/scanout_test $"($host):l4t/"
+    let card = ssh $root "ls /dev/dri/card* | head -n 1" | str trim
+    open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c 'exec l4t/scanout_test ($card) {{ seconds }}'"
 
 # List new patches on a lore list touching given paths (default: linux-tegra, drivers/soc/tegra/pmc.c)
 [positional-arguments]
