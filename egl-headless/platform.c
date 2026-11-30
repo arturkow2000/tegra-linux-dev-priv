@@ -4,7 +4,9 @@
  * EGL proxy: checks the client extensions, gets the display of a GBM device
  * with eglGetPlatformDisplayEXT(), renders a frame into a GBM surface made a
  * window with eglCreatePlatformWindowSurfaceEXT() and locks it as the front
- * buffer. Needs the GBM backend, but no DRM master.
+ * buffer. Then makes a context without a config (EGL_KHR_no_config_context)
+ * current without surfaces and renders into an FBO with it, like wlroots.
+ * Needs the GBM backend, but no DRM master.
  *
  * platform [/dev/dri/cardN]. libgbm is loaded at run time.
  */
@@ -22,6 +24,10 @@
 
 #define W 256
 #define H 256
+
+#ifndef EGL_NO_CONFIG_KHR
+#define EGL_NO_CONFIG_KHR ((EGLConfig)0)
+#endif
 
 #ifndef EGL_PLATFORM_GBM_KHR
 #define EGL_PLATFORM_GBM_KHR 0x31D7
@@ -129,6 +135,77 @@ static int choose_config(EGLDisplay dpy, EGLint visual, EGLConfig *config)
 		}
 	}
 	return 1;
+}
+
+/*
+ * A context without a config, current without surfaces, rendering into a
+ * texture FBO: a red triangle on blue, checked with glReadPixels().
+ */
+static int no_config(EGLDisplay dpy, GLuint (*make_program)(void))
+{
+	static const EGLint attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+	static const GLfloat verts[] = {
+		 0.0f,  0.8f, 1.0f, 0.0f, 0.0f,
+		-0.8f, -0.8f, 1.0f, 0.0f, 0.0f,
+		 0.8f, -0.8f, 1.0f, 0.0f, 0.0f,
+	};
+	unsigned char corner[4], center[4];
+	EGLint id = -1;
+	EGLContext ctx;
+	GLuint tex, fbo, prog;
+
+	if (!has_ext(eglQueryString(dpy, EGL_EXTENSIONS),
+		     "EGL_KHR_no_config_context")) {
+		fprintf(stderr, "no EGL_KHR_no_config_context\n");
+		return 1;
+	}
+	ctx = eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attrs);
+	if (ctx == EGL_NO_CONTEXT)
+		return egl_fail("eglCreateContext(EGL_NO_CONFIG_KHR)");
+	if (!eglQueryContext(dpy, ctx, EGL_CONFIG_ID, &id) || id != 0) {
+		fprintf(stderr, "EGL_CONFIG_ID %d, expected 0\n", id);
+		return 1;
+	}
+	if (!eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
+		return egl_fail("eglMakeCurrent(no config, no surface)");
+
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W, H, 0, GL_RGBA,
+		     GL_UNSIGNED_BYTE, NULL);
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+			       GL_TEXTURE_2D, tex, 0);
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		fprintf(stderr, "framebuffer incomplete\n");
+		return 1;
+	}
+	prog = make_program();
+	if (!prog)
+		return 1;
+	glViewport(0, 0, W, H);
+	glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glUseProgram(prog);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(GLfloat), verts);
+	glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(GLfloat),
+			      verts + 2);
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, corner);
+	glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, center);
+	printf("no config context: corner %u,%u,%u center %u,%u,%u\n",
+	       corner[0], corner[1], corner[2], center[0], center[1], center[2]);
+	if (corner[2] != 255 || corner[0] || center[0] != 255 || center[2]) {
+		fprintf(stderr, "wrong pixels\n");
+		return 1;
+	}
+
+	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroyContext(dpy, ctx);
+	return 0;
 }
 
 int main(int argc, char **argv)
@@ -251,6 +328,9 @@ int main(int argc, char **argv)
 	eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroySurface(dpy, surface);
 	eglDestroyContext(dpy, ctx);
+
+	if (no_config(dpy, program))
+		return 1;
 	eglTerminate(dpy);
 	gbm.surface_destroy(gs);
 	gbm.device_destroy(dev);

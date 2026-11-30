@@ -11,6 +11,10 @@
  *    eglGetDisplay() of it, and its windows are gbm_surfaces, both of which
  *    the headless libnvwsi handles. The client extensions are reported by
  *    eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS), which the blob fails.
+ *  - EGL_KHR_no_config_context, emulated: a context made without a config
+ *    gets a GLES2 renderable 8 bit RGB one picked here. That suits users
+ *    making it current without surfaces (wlroots); with a surface of a
+ *    different config, the blob may refuse it with EGL_BAD_MATCH.
  *  - eglGetProcAddress() gives the proxy's functions for what it exports.
  *
  * Errors of the proxy's own are reported by eglGetError() until the next
@@ -22,6 +26,7 @@
 #include <dlfcn.h>
 #include <libgen.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +39,12 @@
 #ifndef EGL_PLATFORM_GBM_KHR
 #define EGL_PLATFORM_GBM_KHR 0x31D7
 #endif
+#ifndef EGL_NO_CONFIG_KHR
+#define EGL_NO_CONFIG_KHR ((EGLConfig)0)
+#endif
+
+/* added to the blob's display extensions */
+static const char display_extensions[] = " EGL_KHR_no_config_context";
 
 static const char client_extensions[] =
 	"EGL_EXT_client_extensions "
@@ -142,17 +153,13 @@ FORWARD(EGLBoolean, eglReleaseTexImage, (EGLDisplay dpy, EGLSurface surface,
 	EGLint buffer), (dpy, surface, buffer))
 FORWARD(EGLBoolean, eglSwapInterval, (EGLDisplay dpy, EGLint interval),
 	(dpy, interval))
-FORWARD(EGLContext, eglCreateContext, (EGLDisplay dpy, EGLConfig config,
-	EGLContext share, const EGLint *attribs), (dpy, config, share, attribs))
-FORWARD(EGLBoolean, eglDestroyContext, (EGLDisplay dpy, EGLContext ctx),
-	(dpy, ctx))
+
 FORWARD(EGLBoolean, eglMakeCurrent, (EGLDisplay dpy, EGLSurface draw,
 	EGLSurface read, EGLContext ctx), (dpy, draw, read, ctx))
 FORWARD(EGLContext, eglGetCurrentContext, (void), ())
 FORWARD(EGLSurface, eglGetCurrentSurface, (EGLint readdraw), (readdraw))
 FORWARD(EGLDisplay, eglGetCurrentDisplay, (void), ())
-FORWARD(EGLBoolean, eglQueryContext, (EGLDisplay dpy, EGLContext ctx,
-	EGLint attrib, EGLint *value), (dpy, ctx, attrib, value))
+
 FORWARD(EGLBoolean, eglWaitGL, (void), ())
 FORWARD(EGLBoolean, eglWaitNative, (EGLint engine), (engine))
 FORWARD(EGLBoolean, eglSwapBuffers, (EGLDisplay dpy, EGLSurface surface),
@@ -184,19 +191,147 @@ EXPORT EGLint eglGetError(void)
 	return fn();
 }
 
-/* The client extensions for EGL_NO_DISPLAY, the rest is the blob's. */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * The client extensions for EGL_NO_DISPLAY, the display extensions with the
+ * proxy's, the rest is the blob's.
+ */
 EXPORT const char *eglQueryString(EGLDisplay dpy, EGLint name)
 {
 	static const char *(*fn)(EGLDisplay, EGLint);
+	static struct {
+		EGLDisplay dpy;
+		char *exts;
+	} cache[4];
+	const char *exts;
+	unsigned int i;
 
-	if (dpy == EGL_NO_DISPLAY && name == EGL_EXTENSIONS) {
-		proxy_error = EGL_SUCCESS;
+	proxy_error = EGL_SUCCESS;
+	if (dpy == EGL_NO_DISPLAY && name == EGL_EXTENSIONS)
 		return client_extensions;
-	}
 	if (!fn)
 		fn = real_sym("eglQueryString");
+	exts = fn(dpy, name);
+	if (!exts || name != EGL_EXTENSIONS)
+		return exts;
+
+	/* the strings stay valid as long as the display, keep them */
+	pthread_mutex_lock(&lock);
+	for (i = 0; i < sizeof(cache) / sizeof(cache[0]); i++) {
+		if (cache[i].dpy == dpy || !cache[i].exts) {
+			if (!cache[i].exts &&
+			    asprintf(&cache[i].exts, "%s%s", exts,
+				     display_extensions) < 0)
+				cache[i].exts = NULL;
+			cache[i].dpy = dpy;
+			exts = cache[i].exts ? cache[i].exts : exts;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return exts;
+}
+
+/* EGL_KHR_no_config_context: the contexts made without a config */
+#define MAX_NO_CONFIG_CONTEXTS 64
+static EGLContext no_config_contexts[MAX_NO_CONFIG_CONTEXTS];
+
+static int no_config_context(EGLContext ctx, int add, int remove)
+{
+	int i, found = 0;
+
+	pthread_mutex_lock(&lock);
+	for (i = 0; i < MAX_NO_CONFIG_CONTEXTS; i++) {
+		if (no_config_contexts[i] == ctx) {
+			found = 1;
+			if (remove)
+				no_config_contexts[i] = EGL_NO_CONTEXT;
+			break;
+		}
+	}
+	for (i = 0; add && !found && i < MAX_NO_CONFIG_CONTEXTS; i++) {
+		if (no_config_contexts[i] == EGL_NO_CONTEXT) {
+			no_config_contexts[i] = ctx;
+			found = 1;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return found;
+}
+
+/* The config for contexts made without one, see the top of the file. */
+static EGLConfig pick_config(EGLDisplay dpy)
+{
+	static const EGLint attribs[] = {
+		EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+		EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+		EGL_NONE,
+	};
+	EGLConfig config;
+	EGLint n;
+
+	if (!eglChooseConfig(dpy, attribs, &config, 1, &n) || !n)
+		return EGL_NO_CONFIG_KHR;
+	return config;
+}
+
+EXPORT EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config,
+				   EGLContext share, const EGLint *attribs)
+{
+	static EGLContext (*fn)(EGLDisplay, EGLConfig, EGLContext,
+				const EGLint *);
+	int no_config = config == EGL_NO_CONFIG_KHR;
+	EGLContext ctx;
+
+	if (!fn)
+		fn = real_sym("eglCreateContext");
+	if (no_config) {
+		config = pick_config(dpy);
+		TRACE("(%p): no config, picked %p", dpy, config);
+		if (config == EGL_NO_CONFIG_KHR) {
+			fail(EGL_BAD_MATCH);
+			return EGL_NO_CONTEXT;
+		}
+	}
+
 	proxy_error = EGL_SUCCESS;
-	return fn(dpy, name);
+	ctx = fn(dpy, config, share, attribs);
+	if (ctx != EGL_NO_CONTEXT && no_config &&
+	    !no_config_context(ctx, 1, 0))
+		fprintf(stderr, "nvegl: too many contexts without a config\n");
+	return ctx;
+}
+
+EXPORT EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx)
+{
+	static EGLBoolean (*fn)(EGLDisplay, EGLContext);
+	EGLBoolean ret;
+
+	if (!fn)
+		fn = real_sym("eglDestroyContext");
+	proxy_error = EGL_SUCCESS;
+	ret = fn(dpy, ctx);
+	if (ret)
+		no_config_context(ctx, 0, 1);
+	return ret;
+}
+
+/* EGL_CONFIG_ID is 0 for contexts made without a config */
+EXPORT EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx,
+				  EGLint attrib, EGLint *value)
+{
+	static EGLBoolean (*fn)(EGLDisplay, EGLContext, EGLint, EGLint *);
+	EGLBoolean ret;
+
+	if (!fn)
+		fn = real_sym("eglQueryContext");
+	proxy_error = EGL_SUCCESS;
+	ret = fn(dpy, ctx, attrib, value);
+	if (ret && attrib == EGL_CONFIG_ID && no_config_context(ctx, 0, 0))
+		*value = 0;
+	return ret;
 }
 
 /* EGL_EXT_platform_base */
