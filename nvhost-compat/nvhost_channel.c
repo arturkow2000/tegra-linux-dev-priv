@@ -7,8 +7,8 @@
  *
  * A submit is a SUBMIT_EXT ioctl with the header, then write()s with the
  * cmdbufs, relocs, waitchks and (V2) reloc shifts it announced, then FLUSH.
- * Implemented so far: SET_NVMAP_FD, GET_SYNCPOINTS, GET_WAITBASES and
- * SUBMIT_EXT; the other ioctls and write() are stubs.
+ * Implemented so far: SET_NVMAP_FD, GET_SYNCPOINTS, GET_WAITBASES, SUBMIT_EXT
+ * and write(); the other ioctls are stubs.
  */
 
 #include <linux/file.h>
@@ -338,13 +338,91 @@ static long nvhost_channel_ioctl(struct file *filp, unsigned int cmd,
 	return err;
 }
 
-/* the V0 submit interface: header, cmdbufs, relocs and waitchks */
+/*
+ * Copies as many whole entries of size bytes as remain in the write and are
+ * still expected. Returns how many, 0 if not even one fits.
+ */
+static int nvhost_submit_copy(void *array, u32 *done, u32 total, size_t size,
+			      const char __user **buf, size_t *remaining)
+{
+	u32 n = min_t(size_t, *remaining / size, total - *done);
+
+	if (!n)
+		return 0;
+
+	if (copy_from_user(array + *done * size, *buf, n * size))
+		return -EFAULT;
+
+	*done += n;
+	*buf += n * size;
+	*remaining -= n * size;
+	return n;
+}
+
+/*
+ * Receives the payload announced by SUBMIT_EXT: cmdbufs, relocs, waitchks,
+ * then reloc shifts for V2, in any number of writes, like downstream. A
+ * trailing partial entry is left unconsumed. Downstream also parsed a V0
+ * header here once a submit was complete, but only after a SUBMIT_EXT, which
+ * the blobs always use.
+ */
 static ssize_t nvhost_channel_write(struct file *filp, const char __user *buf,
 				    size_t count, loff_t *offp)
 {
-	pr_warn_ratelimited("%s: %s: write() submit not implemented\n",
-			    nvhost_channel_name(filp), current->comm);
-	return -EOPNOTSUPP;
+	struct nvhost_channel_ctx *ctx = filp->private_data;
+	struct nvhost_submit *submit;
+	size_t remaining = count;
+	int ret = 0;
+
+	mutex_lock(&ctx->lock);
+
+	submit = ctx->submit;
+	if (!submit) {
+		ret = -EIO;
+		goto unlock;
+	}
+
+	while (remaining) {
+		if (submit->cmdbufs_done < submit->hdr.num_cmdbufs)
+			ret = nvhost_submit_copy(submit->cmdbufs,
+						 &submit->cmdbufs_done,
+						 submit->hdr.num_cmdbufs,
+						 sizeof(*submit->cmdbufs),
+						 &buf, &remaining);
+		else if (submit->relocs_done < submit->hdr.num_relocs)
+			ret = nvhost_submit_copy(submit->relocs,
+						 &submit->relocs_done,
+						 submit->hdr.num_relocs,
+						 sizeof(*submit->relocs),
+						 &buf, &remaining);
+		else if (submit->waitchks_done < submit->hdr.num_waitchks)
+			ret = nvhost_submit_copy(submit->waitchks,
+						 &submit->waitchks_done,
+						 submit->hdr.num_waitchks,
+						 sizeof(*submit->waitchks),
+						 &buf, &remaining);
+		else if (submit->relocshifts_done < submit->num_relocshifts)
+			ret = nvhost_submit_copy(submit->relocshifts,
+						 &submit->relocshifts_done,
+						 submit->num_relocshifts,
+						 sizeof(*submit->relocshifts),
+						 &buf, &remaining);
+		else
+			ret = -EIO;	/* more than the header announced */
+
+		if (ret <= 0)
+			break;
+	}
+
+	if (ret < 0) {
+		pr_warn_ratelimited("%s: %s: submit write error %d\n",
+				    ctx->dev->misc.name, current->comm, ret);
+		nvhost_channel_submit_reset(ctx);
+	}
+
+unlock:
+	mutex_unlock(&ctx->lock);
+	return ret < 0 ? ret : count - remaining;
 }
 
 static int nvhost_channel_open(struct inode *inode, struct file *filp)
