@@ -97,10 +97,15 @@ egl-deploy host="":
             -DTEGRA_TRIPLE=armv7l-unknown-linux-gnueabihf
             $"-DNVIDIA_LIB_DIR=($libs)")
     }
+    # wl-dmabuf links against the device's own libwayland-client
+    rsync -aL --mkpath -e $rsh $"($host):/usr/lib/libwayland-client.so.0" egl-headless/build/sysroot/
     cmake --build egl-headless/build
     rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
     rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window egl-headless/build/platform egl-headless/build/dmabuf $"($host):l4t/"
     rsync -a --mkpath -e $rsh egl-headless/build/egl-proxy/libEGL.so.1 $"($host):l4t/egl/"
+    if ("egl-headless/build/wl-dmabuf" | path exists) {
+        rsync -a -e $rsh egl-headless/build/wl-dmabuf $"($host):l4t/"
+    }
     rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
     rsync -a --mkpath -e $rsh egl-headless/build/gbm/tegra_gbm.so $"($host):l4t/gbm/"
 
@@ -187,7 +192,9 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
     open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c '($cmd)'"
 
 # A bare labwc (empty config dir, so no autostart or Tambora session setup)
-# with a single foot window; closing it ends the session. It runs in a logind
+# with a single client, foot by default, run in ~/l4t without the blob's
+# environment; closing it ends the session. E.g. --client "./wl-dmabuf --nvmap"
+# tests the dma-buf import. It runs in a logind
 # session of its own like kmscube, the main session gets the seat back after.
 # --debug enables labwc's full logging, NVEGL_DEBUG and NVWSI_DEBUG are passed
 # on if set.
@@ -196,7 +203,8 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
 [arg("debug", long, value="true", help="Run labwc with full logging (-d)")]
 [arg("seconds", long, help="Stop labwc after this many seconds, 0 for no limit (default: 0); being stopped counts as success")]
-labwc host="" debug="false" seconds="0": (egl-deploy host)
+[arg("client", long, help="The client labwc runs, in ~/l4t (default: foot)")]
+labwc host="" debug="false" seconds="0" client="foot": (egl-deploy host)
     #!/usr/bin/env nu
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
     let user = $host | split row "@" | first
@@ -204,8 +212,8 @@ labwc host="" debug="false" seconds="0": (egl-deploy host)
     let dbg_env = [ NVEGL_DEBUG NVWSI_DEBUG ] | where { |v| ($env | get -o $v) != null } | each { |v| $"($v)=($env | get $v) " } | str join
     let flags = if {{ debug }} { "-d" } else { "" }
     let limit = if {{ seconds }} > 0 { "timeout {{ seconds }} " } else { "" }
-    # foot doesn't use EGL, it gets the plain environment
-    let foot = "env -u LD_LIBRARY_PATH -u GBM_BACKEND -u GBM_BACKENDS_PATH foot"
+    # the client gets the plain environment, without the blob
+    let foot = "env -u LD_LIBRARY_PATH -u GBM_BACKEND -u GBM_BACKENDS_PATH {{ client }}"
     let cmd = $"cd l4t && mkdir -p labwc-empty && ($dbg_env)LIBSEAT_BACKEND=logind WLR_RENDERER=gles2 WLR_BACKENDS=drm,libinput XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=labwc:wlroots GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ($limit)labwc ($flags) -C $HOME/l4t/labwc-empty -S \"($foot)\"; rc=$?; [ $rc = 124 ] && exit 0; exit $rc"
     open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c '($cmd)'"
 

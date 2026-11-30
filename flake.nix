@@ -240,6 +240,10 @@
               # the device's own libraries.
               LIBDRM_INCLUDE_DIR = "${pkgsMusl.pkgsBuildBuild.libdrm.dev}/include";
               GBM_INCLUDE_DIR = "${lib.getDev pkgsMusl.pkgsBuildBuild.libgbm}/include";
+              # Wayland client headers and protocols for wl-dmabuf; it links
+              # against the device's own libwayland-client.
+              WAYLAND_INCLUDE_DIR = "${pkgsMusl.pkgsBuildBuild.wayland.dev}/include";
+              WAYLAND_PROTOCOLS_DIR = "${pkgsMusl.pkgsBuildBuild.wayland-protocols}/share/wayland-protocols";
             };
           packages = [
             # Linux needs unwrapped compiler. Nix wrappers are meant for hosted environments and will completely break the kernel.
@@ -295,6 +299,7 @@
               buildInputs = (old.buildInputs or [ ]) ++ [ pkgsMusl.pkgsBuildBuild.aws-lc ];
             }))
             pkgsMusl.pkgsBuildBuild.cmake
+            pkgsMusl.pkgsBuildBuild.wayland-scanner
             pkgsMusl.pkgsBuildBuild.ninja
             pkgsMusl.pkgsBuildBuild.ripgrep
             pkgsMusl.pkgsBuildBuild.just

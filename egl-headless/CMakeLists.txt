@@ -94,3 +94,50 @@ set_target_properties(egl_proxy PROPERTIES
     SOVERSION 1
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/egl-proxy"
     SKIP_BUILD_RPATH ON)
+
+# wl-dmabuf: a Wayland client showing CPU-drawn dma-bufs through
+# zwp_linux_dmabuf_v1, to test the compositor's import. Links against the
+# device's own libwayland-client, which egl-deploy copies to sysroot/.
+set(WAYLAND_INCLUDE_DIR "$ENV{WAYLAND_INCLUDE_DIR}" CACHE PATH
+    "Wayland client headers (default: $WAYLAND_INCLUDE_DIR)")
+set(WAYLAND_PROTOCOLS_DIR "$ENV{WAYLAND_PROTOCOLS_DIR}" CACHE PATH
+    "wayland-protocols XML files (default: $WAYLAND_PROTOCOLS_DIR)")
+# cached empty before the dev shell had them
+foreach(var WAYLAND_INCLUDE_DIR WAYLAND_PROTOCOLS_DIR)
+    if(NOT ${var} AND DEFINED ENV{${var}})
+        set(${var} "$ENV{${var}}" CACHE PATH "" FORCE)
+    endif()
+endforeach()
+set(WAYLAND_CLIENT_LIBRARY "${CMAKE_BINARY_DIR}/sysroot/libwayland-client.so.0"
+    CACHE FILEPATH "The device's libwayland-client.so.0")
+find_program(WAYLAND_SCANNER wayland-scanner)
+if(NOT WAYLAND_SCANNER OR NOT EXISTS "${WAYLAND_INCLUDE_DIR}/wayland-client.h"
+   OR NOT EXISTS "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml")
+    message(STATUS "wl-dmabuf skipped: no wayland-scanner, Wayland headers or protocols")
+else()
+    set(protocols
+        "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml"
+        "${WAYLAND_PROTOCOLS_DIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml")
+    set(protocol_sources)
+    foreach(xml ${protocols})
+        get_filename_component(name "${xml}" NAME_WE)
+        add_custom_command(
+            OUTPUT "${name}-client.h" "${name}.c"
+            COMMAND "${WAYLAND_SCANNER}" client-header "${xml}" "${name}-client.h"
+            COMMAND "${WAYLAND_SCANNER}" private-code "${xml}" "${name}.c"
+            DEPENDS "${xml}")
+        list(APPEND protocol_sources "${CMAKE_CURRENT_BINARY_DIR}/${name}.c"
+             "${CMAKE_CURRENT_BINARY_DIR}/${name}-client.h")
+    endforeach()
+    add_executable(wl-dmabuf wl-dmabuf.c ${protocol_sources})
+    target_include_directories(wl-dmabuf PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}"
+        "${WAYLAND_INCLUDE_DIR}"
+        "${LIBDRM_INCLUDE_DIR}/libdrm"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../nvhost-compat")
+    target_compile_options(wl-dmabuf PRIVATE -Wall -Wextra)
+    target_link_libraries(wl-dmabuf PRIVATE "${WAYLAND_CLIENT_LIBRARY}")
+    target_link_options(wl-dmabuf PRIVATE
+        "-Wl,-rpath-link,${CMAKE_BINARY_DIR}/sysroot")
+    set_target_properties(wl-dmabuf PROPERTIES SKIP_BUILD_RPATH ON)
+endif()
