@@ -94,13 +94,13 @@ egl-deploy host="":
     }
     cmake --build egl-headless/build
     rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
-    rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle $"($host):l4t/"
+    rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window $"($host):l4t/"
     rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
 
 # Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
 [arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/egl.strace on the device")]
-[arg("app", long, help="Program to run: egl-headless (default) or triangle")]
+[arg("app", long, help="Program to run: egl-headless (default), triangle or window")]
 egl-test host="" strace="false" app="egl-headless": (egl-deploy host)
     #!/usr/bin/env nu
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }

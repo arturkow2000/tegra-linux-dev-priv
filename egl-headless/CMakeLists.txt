@@ -16,7 +16,7 @@ foreach(lib libEGL.so.1 libGLESv2.so.2)
 endforeach()
 
 # Programs linked straight against the NVIDIA libEGL and libGLESv2
-foreach(app egl-headless triangle)
+foreach(app egl-headless triangle window)
     add_executable(${app})
     target_include_directories(${app} PRIVATE "${KHRONOS_INCLUDE_DIR}")
     target_compile_options(${app} PRIVATE -Wall -Wextra)
@@ -33,11 +33,17 @@ foreach(app egl-headless triangle)
 endforeach()
 target_sources(egl-headless PRIVATE main.c)
 target_sources(triangle PRIVATE triangle.c)
+target_sources(window PRIVATE window.c)
 
 # Headless libnvwsi.so replacing the L4T one, which needs NVIDIA's X driver.
 # Deployed to its own directory, ahead of the blobs in LD_LIBRARY_PATH.
 add_library(nvwsi SHARED nvwsi-null/nvwsi.c)
 target_compile_options(nvwsi PRIVATE -Wall -Wextra -fvisibility=hidden)
+# libnvrm for the window buffers, libnvrm_graphics for fences
+target_link_libraries(nvwsi PRIVATE
+    "${NVIDIA_LIB_DIR}/libnvrm.so"
+    "${NVIDIA_LIB_DIR}/libnvrm_graphics.so")
+target_link_options(nvwsi PRIVATE "-Wl,-rpath-link,${NVIDIA_LIB_DIR}")
 set_target_properties(nvwsi PROPERTIES
     OUTPUT_NAME nvwsi
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/nvwsi-null"
