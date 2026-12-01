@@ -6,6 +6,8 @@ use std::ffi::c_int;
 use bytemuck::Pod;
 use rustix::{io::Errno, ioctl::Opcode};
 
+use crate::events;
+
 pub trait Device: Send + Sync {
     /// The device node, for messages.
     fn name(&self) -> &str;
@@ -43,12 +45,12 @@ pub trait Device: Send + Sync {
 
 /// An operation the device has but we don't emulate yet.
 pub fn stub<T>(device: &str, what: &str) -> Result<T, Errno> {
-    log::warn!("{device}: {what} not implemented");
+    events::unimplemented(device.as_bytes(), what.as_bytes());
     Err(Errno::OPNOTSUPP)
 }
 
 pub fn unknown_ioctl<T>(device: &str, request: Opcode) -> Result<T, Errno> {
-    log::warn!("{device}: unknown ioctl 0x{request:08x}");
+    events::unknown_ioctl(request, device.as_bytes());
     Err(Errno::NOTTY)
 }
 

@@ -33,7 +33,7 @@ use goblin::{
 
 use crate::{
     dl::{self, PhdrInfo},
-    hooks, logger,
+    events, hooks,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -144,10 +144,7 @@ unsafe fn patch_relocs(
         let slot = (base + r.r_offset as usize) as *mut usize;
         if let Some(hook) = hook_for(library, name) {
             if unsafe { *slot } != hook {
-                log::trace!(
-                    "hooking {} at {slot:p}",
-                    core::str::from_utf8(name).unwrap_or("?")
-                );
+                events::hook(slot as u32, name);
             }
             unsafe { patch_slot(slot, hook, relro) };
         }
@@ -243,7 +240,7 @@ fn rerun_constructors(name: &str, init: InitArray, opened: &AtomicBool, rerun: &
     if opened.load(Ordering::Acquire) || rerun.swap(true, Ordering::AcqRel) {
         return;
     }
-    log::debug!("running the constructors of {name} again");
+    events::ctor_rerun(name.as_bytes());
     for f in init {
         // SAFETY: what the loader called, which takes no arguments here
         unsafe { f() };
@@ -258,11 +255,11 @@ pub extern "C" fn nvhook_install() {
 /// Patches only: the blobs' constructors may still be about to run.
 #[ctor(unsafe)]
 fn init() {
-    logger::init();
+    events::init();
     install(false);
 }
 
 #[dtor::dtor(unsafe)]
 fn fini() {
-    logger::fini();
+    events::fini();
 }

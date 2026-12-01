@@ -11,7 +11,7 @@
 //! reinstall afterwards, and the EGL proxy calls nvhook_install() after loading
 //! the NVIDIA libEGL (which pulls in libnvrm). No application involvement.
 //!
-//! `init`, `dl` and `logger` run from the constructor, before std is usable,
+//! `init`, `dl` and `events` run from the constructor, before std is usable,
 //! so they use only core, libc and no_std crates. Everything else runs when the blobs call a hook.
 //!
 //! 32-bit ARM glibc only, like the blobs.
@@ -21,9 +21,9 @@
 mod device;
 mod dl;
 mod drm;
+mod events;
 mod hooks;
 mod init;
-mod logger;
 mod nvhost;
 mod nvmap;
 mod stream;

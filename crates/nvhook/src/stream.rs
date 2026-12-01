@@ -16,7 +16,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use rustix::io::Errno;
 
-use crate::nvmap::{self, Handle};
+use crate::{
+    events,
+    nvmap::{self, Handle},
+};
 
 const CLASS_HOST1X: u32 = 0x01;
 const CLASS_GR2D: u32 = 0x51;
@@ -192,7 +195,7 @@ impl State<'_> {
                     if self.class == CLASS_HOST1X {
                         self.host1x(reg, word & 0xffff)?;
                     } else if is_addr_reg(self.class, reg) {
-                        log::warn!("immediate address 0x{:x} to 0x{reg:x}", word & 0xffff);
+                        events::stream_imm_address(self.class, reg, word & 0xffff);
                         return Err(Errno::INVAL);
                     } else {
                         self.job.words.push(word);
@@ -202,15 +205,12 @@ impl State<'_> {
                 // EXTEND: module locks
                 14 => continue,
                 _ => {
-                    log::warn!(
-                        "unsupported opcode {op} ({word:08x}) in class 0x{:x}",
-                        self.class
-                    );
+                    events::stream_opcode(self.class, word);
                     return Err(Errno::INVAL);
                 }
             };
             if i + regs.len() > w.len() {
-                log::warn!("opcode {word:08x} runs past its gather");
+                events::stream_overrun(word);
                 return Err(Errno::INVAL);
             }
             if self.class == CLASS_HOST1X {
@@ -260,10 +260,7 @@ impl State<'_> {
                     word,
                 }),
                 None => {
-                    log::warn!(
-                        "address {data:08x} to 0x{reg:x} of class 0x{:x} isn't of a handle",
-                        self.class
-                    );
+                    events::stream_address(self.class, reg, data);
                     return Err(Errno::INVAL);
                 }
             },
@@ -289,7 +286,7 @@ impl State<'_> {
                     }
                     Base::Absolute(value) => self.job.cmds.push(Cmd::Wait { syncpt, value }),
                     Base::Relative(_) => {
-                        log::warn!("wait for syncpoint {syncpt} relative to the job's");
+                        events::stream_relative_wait(syncpt);
                         return Err(Errno::INVAL);
                     }
                 }
@@ -302,7 +299,7 @@ impl State<'_> {
                 self.base = Base::Absolute(data & 0xff_ffff)
             }
             _ => {
-                log::warn!("unsupported host1x method 0x{reg:x} = {data:08x}");
+                events::stream_host1x_method(reg, data);
                 return Err(Errno::INVAL);
             }
         }

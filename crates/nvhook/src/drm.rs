@@ -13,7 +13,10 @@
 use std::{
     fs,
     num::NonZeroU32,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::{
+        fd::{AsFd, BorrowedFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     sync::OnceLock,
 };
 
@@ -23,6 +26,8 @@ use rustix::{
     io::Errno,
     ioctl::{self, Opcode, Updater, opcode},
 };
+
+use crate::events;
 
 pub mod abi {
     use bytemuck::{Pod, Zeroable};
@@ -215,11 +220,11 @@ impl Tegra {
             };
             let tegra = Self { fd };
             if drm::Device::get_driver(&tegra).is_ok_and(|d| d.name() == "tegra") {
-                log::debug!("Tegra DRM at {}", path.display());
+                events::drm_node(0, path.as_os_str().as_bytes());
                 return Ok(tegra);
             }
         }
-        log::warn!("no Tegra DRM render node");
+        events::drm_node(-Errno::NODEV.raw_os_error(), b"");
         Err(Errno::NODEV)
     }
 
@@ -414,7 +419,7 @@ impl Gem {
 impl Drop for Gem {
     fn drop(&mut self) {
         if let Err(e) = self.tegra.close_buffer(buffer::Handle::from(self.handle)) {
-            log::warn!("closing GEM {}: {e}", self.handle);
+            events::gem_close(self.handle.get(), -e.raw_os_error().unwrap_or(libc::EIO));
         }
     }
 }

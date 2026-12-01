@@ -18,7 +18,6 @@ ctor = { version = "1", default-features = false, features = ["proc_macro", "pri
 libc = { version = "0.2", default-features = false }
 goblin = { version = "0.10", default-features = false, features = ["elf32"] }
 errno = { version = "0.3", default-features = false, features = ["std"] }
-log = { version = "0.4", default-features = false }
 rustix = { version = "1", default-features = false, features = ["std", "fs", "mm", "param", "stdio"] }
 bytemuck = { version = "1", features = ["derive"] }
 drm = { version = "0.15", default-features = false }

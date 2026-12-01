@@ -34,6 +34,7 @@ use rustix::{
 use crate::{
     device::{Device, arg, stub, unknown_ioctl},
     drm::{Gem, Tegra},
+    events,
 };
 
 mod abi {
@@ -398,7 +399,7 @@ impl Nvmap {
         let h = self.get(op.handle).ok_or(Errno::INVAL)?;
         h.memory.get_or_try_init(|| {
             let gem = Tegra::get()?.gem_create(h.alloc_size())?;
-            log::debug!("handle {}: {} bytes, GEM {}", h.id, h.size, gem.handle());
+            events::nvmap_alloc(h.id, h.size, gem.handle());
             // CMA aligns to the allocation's order, which covers sane alignments
             Ok::<_, Errno>(Memory {
                 gem,

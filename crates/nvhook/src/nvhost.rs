@@ -21,7 +21,7 @@ use rustix::{
 use crate::{
     device::{Device, arg, stub, unknown_ioctl},
     drm::{self, Gem, Tegra},
-    hooks,
+    events, hooks,
     nvmap::{self, Handle},
     stream::{Cmd, Gather, Relocs, Target, Translator},
 };
@@ -454,9 +454,11 @@ impl Channel {
                 }
             };
         let channel = channel(scratch);
-        log::debug!(
-            "{}: context {context}, syncpoints {syncpt} {syncpt1:?}",
-            engine.name()
+        events::channel_open(
+            engine.class(),
+            context,
+            syncpt,
+            syncpt1.map_or(-1, |id| id as i32),
         );
         Ok(channel)
     }
@@ -470,11 +472,10 @@ impl Channel {
         let bit = |id: u32| 1u32.checked_shl(id).ok_or(Errno::INVAL);
         // the blobs take the lowest bit for the syncpoint with the wait base
         if self.syncpt1.is_some_and(|id1| id1 < self.syncpt) {
-            log::warn!(
-                "{}: syncpoint {:?} is below {}",
-                self.engine.name(),
-                self.syncpt1,
-                self.syncpt
+            events::channel_syncpt_order(
+                self.engine.class(),
+                self.syncpt,
+                self.syncpt1.unwrap_or(0),
             );
             return Err(Errno::INVAL);
         }
@@ -485,11 +486,7 @@ impl Channel {
     fn set_nvmap_fd(&self, args: &abi::SetNvmapFd) -> Result<c_int, Errno> {
         let is_nvmap = hooks::device(args.fd as c_int).is_some_and(|d| d.is_nvmap());
         if !is_nvmap {
-            log::warn!(
-                "{}: SET_NVMAP_FD of fd {}, not /dev/nvmap",
-                self.engine.name(),
-                args.fd
-            );
+            events::channel_nvmap_fd(self.engine.class(), args.fd);
             return Err(Errno::BADF);
         }
         self.state.lock().unwrap().nvmap_set = true;
@@ -500,7 +497,7 @@ impl Channel {
         let mut state = self.state.lock().unwrap();
         // a complete but unflushed submit is replaced, like downstream
         if state.submit.take().is_some_and(|s| !s.complete()) {
-            log::warn!("{}: submit out of sync", self.engine.name());
+            events::submit_out_of_sync(self.engine.class());
             return Err(Errno::IO);
         }
         if hdr.submit_version > abi::SUBMIT_VERSION_V2 {
@@ -512,15 +509,14 @@ impl Channel {
         if !state.nvmap_set {
             return Err(Errno::FAULT);
         }
-        log::trace!(
-            "{}: submit v{} syncpt {} incrs {} cmdbufs {} relocs {} waitchks {}",
-            self.engine.name(),
+        events::submit(
+            self.engine.class(),
             hdr.submit_version,
             hdr.syncpt_id,
             hdr.syncpt_incrs,
             hdr.num_cmdbufs,
             hdr.num_relocs,
-            hdr.num_waitchks
+            hdr.num_waitchks,
         );
         state.submit = Some(Submit {
             hdr: *hdr,
@@ -596,11 +592,11 @@ impl Channel {
     /// Waitchks are dropped: they only turned waits for expired thresholds
     /// into no-ops, which the waits are anyway.
     fn flush(&self, args: &mut abi::GetParam) -> Result<c_int, Errno> {
-        let name = self.engine.name();
+        let class = self.engine.class();
         let mut state = self.state.lock().unwrap();
         // the submit is consumed whether it works or not
         let Some(submit) = state.submit.take().filter(Submit::complete) else {
-            log::warn!("{name}: flush out of sync");
+            events::flush_out_of_sync(class);
             return Err(Errno::FAULT);
         };
         let gathers = Self::gathers(&submit)?;
@@ -619,7 +615,7 @@ impl Channel {
                     })
                     .collect::<Vec<_>>(),
             )
-            .inspect_err(|_| log::warn!("{name}: can't translate the submit"))?;
+            .inspect_err(|_| events::flush_translate(class))?;
 
         let bufs = job
             .relocs
@@ -669,8 +665,8 @@ impl Channel {
                 &cmds,
                 &job.words,
             )
-            .inspect_err(|e| log::warn!("{name}: submit failed: {e}"))?;
-        log::trace!("{name}: flushed, fence {}", args.value);
+            .inspect_err(|e| events::flush_error(class, -e.raw_os_error()))?;
+        events::flush(class, submit.hdr.syncpt_id, args.value);
         set_max(submit.hdr.syncpt_id, args.value);
 
         // jobs hold the mappings they use
@@ -733,7 +729,7 @@ impl Device for Channel {
         let mut state = self.state.lock().unwrap();
         let result = state.submit.as_mut().ok_or(Errno::IO)?.write(buf);
         if result.is_err() {
-            log::warn!("{}: submit write error", self.engine.name());
+            events::submit_overflow(self.engine.class());
             state.submit = None;
         }
         result

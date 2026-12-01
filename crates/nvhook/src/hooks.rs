@@ -19,7 +19,7 @@ use rustix::{
 
 use crate::{
     device::Device,
-    init,
+    events, init,
     nvhost::{Channel, Ctrl, Engine, SyncptMax},
     nvmap::{self, Nvmap},
 };
@@ -95,7 +95,7 @@ fn path<'a>(path: *const c_char) -> Option<&'a CStr> {
 fn open_device(path: &CStr, flags: c_int, node: Node) -> Result<c_int, Errno> {
     let device = node
         .open()
-        .inspect_err(|e| log::info!("open({path:?}, 0x{flags:x}): {e}"))?;
+        .inspect_err(|e| events::open(-1, -e.raw_os_error(), flags as u32, path.to_bytes()))?;
     let memfd_flags = if flags & libc::O_CLOEXEC != 0 {
         MemfdFlags::CLOEXEC
     } else {
@@ -103,13 +103,7 @@ fn open_device(path: &CStr, flags: c_int, node: Node) -> Result<c_int, Errno> {
     };
     let fd = memfd_create(format!("nvhook:{}", device.name()), memfd_flags)?;
     let raw = fd.as_raw_fd();
-    // syncpoint maxima are read all the time
-    let level = if let Node::SyncptMax(_) = node {
-        log::Level::Trace
-    } else {
-        log::Level::Debug
-    };
-    log::log!(level, "open({path:?}, 0x{flags:x}) -> {raw}");
+    events::open(raw, 0, flags as u32, path.to_bytes());
     FILES.lock().unwrap().insert(raw, File { _fd: fd, device });
     Ok(raw)
 }
