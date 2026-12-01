@@ -9,6 +9,7 @@
 use std::{
     collections::BTreeMap,
     ffi::c_int,
+    os::fd::{AsFd, OwnedFd},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -20,10 +21,11 @@ use rustix::{
 
 use crate::{
     device::{Device, arg, stub, unknown_ioctl},
-    drm::{self, Gem, Tegra},
+    drm::{self, Gem, Syncobj, Tegra},
     events, hooks,
     nvmap::{self, Handle},
     stream::{Cmd, Gather, Relocs, Target, Translator},
+    sync,
 };
 
 mod abi {
@@ -411,6 +413,10 @@ pub struct Channel {
     syncpt1: Option<u32>,
     /// What address 0 is relocated to, see [`crate::stream`].
     scratch: (Gem, u32),
+    /// The fences of the shared buffers a job waits for, and its own, see
+    /// [`Self::flush`].
+    sync_in: Syncobj,
+    sync_out: Syncobj,
     state: Mutex<State>,
 }
 
@@ -431,29 +437,38 @@ impl Channel {
             Engine::Gr3d => None,
         };
         // from here on, drop cleans up
-        let scratch = tegra.gem_create(rustix::param::page_size());
-        let channel = |scratch| Self {
+        let owned = || -> Result<_, Errno> {
+            let gem = tegra.gem_create(rustix::param::page_size())?;
+            let mapping = tegra.channel_map(context, gem.handle())?;
+            Ok((
+                (gem, mapping),
+                tegra.syncobj_create()?,
+                tegra.syncobj_create()?,
+            ))
+        };
+        let channel = |(scratch, sync_in, sync_out)| Self {
             engine,
             tegra,
             context,
             syncpt,
             syncpt1,
             scratch,
+            sync_in,
+            sync_out,
             state: Mutex::default(),
         };
-        let scratch =
-            match scratch.and_then(|gem| Ok((tegra.channel_map(context, gem.handle())?, gem))) {
-                Ok((mapping, gem)) => (gem, mapping),
-                Err(e) => {
-                    let _ = tegra.channel_close(context);
-                    let _ = tegra.syncpoint_free(syncpt);
-                    if let Some(id) = syncpt1 {
-                        let _ = tegra.syncpoint_free(id);
-                    }
-                    return Err(e);
+        let owned = match owned() {
+            Ok(owned) => owned,
+            Err(e) => {
+                let _ = tegra.channel_close(context);
+                let _ = tegra.syncpoint_free(syncpt);
+                if let Some(id) = syncpt1 {
+                    let _ = tegra.syncpoint_free(id);
                 }
-            };
-        let channel = channel(scratch);
+                return Err(e);
+            }
+        };
+        let channel = channel(owned);
         events::channel_open(
             engine.class(),
             context,
@@ -587,6 +602,40 @@ impl Channel {
         Ok(m)
     }
 
+    /// The syncobj with the fences a job using the shared buffers must wait
+    /// for, all their users': the blobs don't say whether they write.
+    fn wait_for(&self, shared: &[&Arc<Handle>]) -> Result<Option<&Syncobj>, Errno> {
+        let mut fence: Option<OwnedFd> = None;
+        for h in shared {
+            let dmabuf = h.memory().and_then(|m| m.dmabuf()).ok_or(Errno::INVAL)?;
+            let f = sync::export(dmabuf, sync::DMA_BUF_SYNC_WRITE)?;
+            fence = Some(match fence {
+                Some(prev) => sync::merge(prev.as_fd(), f.as_fd())?,
+                None => f,
+            });
+        }
+        let Some(fence) = fence else {
+            return Ok(None);
+        };
+        self.sync_in.import_sync_file(fence.as_fd())?;
+        Ok(Some(&self.sync_in))
+    }
+
+    /// Fences the shared buffers with the job just queued, as written, so
+    /// that scanout and other drivers wait for it.
+    fn fence(&self, shared: &[&Arc<Handle>]) -> Result<(), Errno> {
+        if shared.is_empty() {
+            return Ok(());
+        }
+        let fence = self.sync_out.export_sync_file()?;
+        for h in shared {
+            if let Some(dmabuf) = h.memory().and_then(|m| m.dmabuf()) {
+                sync::import(dmabuf, fence.as_fd(), sync::DMA_BUF_SYNC_WRITE)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Queues the received submit as a Tegra DRM job, its streams translated
     /// by [`crate::stream`], returns the syncpoint value it ends at as the fence.
     /// Waitchks are dropped: they only turned waits for expired thresholds
@@ -655,6 +704,23 @@ impl Channel {
                 }
             })
             .collect();
+        // implicit sync of the buffers shared with others
+        let mut shared: Vec<&Arc<Handle>> = job
+            .relocs
+            .iter()
+            .filter_map(|r| match &r.target {
+                Target::Handle(h) => h.memory()?.dmabuf().map(|_| h),
+                Target::Scratch => None,
+            })
+            .collect();
+        shared.sort_by_key(|h| h.id());
+        shared.dedup_by_key(|h| h.id());
+        let sync_in = self.wait_for(&shared).unwrap_or_else(|e| {
+            // shortcut: runs unsynchronized, like before implicit sync
+            events::sync_in_error(class, -e.raw_os_error());
+            None
+        });
+        let sync_out = (!shared.is_empty()).then_some(&self.sync_out);
         args.value = self
             .tegra
             .channel_submit(
@@ -664,9 +730,14 @@ impl Channel {
                 &bufs,
                 &cmds,
                 &job.words,
+                sync_in,
+                sync_out,
             )
             .inspect_err(|e| events::flush_error(class, -e.raw_os_error()))?;
-        events::flush(class, submit.hdr.syncpt_id, args.value);
+        if let Err(e) = self.fence(&shared) {
+            events::sync_out_error(class, -e.raw_os_error());
+        }
+        events::flush(class, submit.hdr.syncpt_id, args.value, shared.len() as u32);
         set_max(submit.hdr.syncpt_id, args.value);
 
         // jobs hold the mappings they use

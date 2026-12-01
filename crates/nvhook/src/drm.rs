@@ -14,13 +14,16 @@ use std::{
     fs,
     num::NonZeroU32,
     os::{
-        fd::{AsFd, BorrowedFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
     sync::OnceLock,
 };
 
-use drm::{buffer, control::Device as _};
+use drm::{
+    buffer,
+    control::{Device as _, syncobj},
+};
 use rustix::{
     fs::{Mode, OFlags},
     io::Errno,
@@ -150,6 +153,19 @@ pub mod abi {
         pub syncpt: SubmitSyncpt,
     }
 
+    /// DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE
+    pub const SYNCOBJ_IMPORT_SYNC_FILE: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct SyncobjHandle {
+        pub handle: u32,
+        pub flags: u32,
+        pub fd: i32,
+        pub pad: u32,
+        pub point: u64,
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy, Pod, Zeroable, Default)]
     pub struct SyncpointAllocate {
@@ -174,6 +190,8 @@ const CHANNEL_UNMAP: Opcode = drm_iowr::<abi::ChannelUnmap>(0x13);
 const CHANNEL_SUBMIT: Opcode = drm_iowr::<abi::ChannelSubmit>(0x14);
 const SYNCPOINT_ALLOCATE: Opcode = drm_iowr::<abi::SyncpointAllocate>(0x20);
 const SYNCPOINT_FREE: Opcode = drm_iowr::<abi::SyncpointAllocate>(0x21);
+/// DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, a core ioctl
+const SYNCOBJ_FD_TO_HANDLE: Opcode = opcode::read_write::<abi::SyncobjHandle>(b'd', 0xc2);
 
 /// DRM_TEGRA_NO_TIMEOUT
 pub const NO_TIMEOUT: u32 = u32::MAX;
@@ -319,8 +337,10 @@ impl Tegra {
         self.ioctl::<CHANNEL_UNMAP, _>(&mut abi::ChannelUnmap { context, mapping })
     }
 
-    /// Queues a job incrementing `syncpt`, one of ours, by `increments`.
+    /// Queues a job incrementing `syncpt`, one of ours, by `increments`,
+    /// after the fence of `syncobj_in`, signalling `syncobj_out` when done.
     /// Returns the value it ends at.
+    #[allow(clippy::too_many_arguments)]
     pub fn channel_submit(
         &self,
         context: u32,
@@ -329,6 +349,8 @@ impl Tegra {
         bufs: &[abi::SubmitBuf],
         cmds: &[abi::SubmitCmd],
         words: &[u32],
+        syncobj_in: Option<&Syncobj>,
+        syncobj_out: Option<&Syncobj>,
     ) -> Result<u32, Errno> {
         let mut args = abi::ChannelSubmit {
             context,
@@ -338,15 +360,25 @@ impl Tegra {
             bufs_ptr: bufs.as_ptr() as u64,
             cmds_ptr: cmds.as_ptr() as u64,
             gather_data_ptr: words.as_ptr() as u64,
+            syncobj_in: syncobj_in.map_or(0, Syncobj::handle),
+            syncobj_out: syncobj_out.map_or(0, Syncobj::handle),
             syncpt: abi::SubmitSyncpt {
                 id: syncpt,
                 increments,
                 ..Default::default()
             },
-            ..Default::default()
         };
         self.ioctl::<CHANNEL_SUBMIT, _>(&mut args)?;
         Ok(args.syncpt.value)
+    }
+
+    /// A binary syncobj, without a fence.
+    pub fn syncobj_create(&'static self) -> Result<Syncobj, Errno> {
+        let handle = self.create_syncobj(false).map_err(errno)?;
+        Ok(Syncobj {
+            tegra: self,
+            handle,
+        })
     }
 
     /// The GEM handle of a dma-buf: an existing one if it's one of ours.
@@ -364,6 +396,41 @@ impl Tegra {
 
     pub fn syncpoint_free(&self, id: u32) -> Result<(), Errno> {
         self.ioctl::<SYNCPOINT_FREE, _>(&mut abi::SyncpointAllocate { id, padding: 0 })
+    }
+}
+
+/// A syncobj, destroyed on drop.
+pub struct Syncobj {
+    tegra: &'static Tegra,
+    handle: syncobj::Handle,
+}
+
+impl Syncobj {
+    pub fn handle(&self) -> u32 {
+        self.handle.into()
+    }
+
+    /// Its fence, as a sync_file.
+    pub fn export_sync_file(&self) -> Result<OwnedFd, Errno> {
+        self.tegra.syncobj_to_fd(self.handle, true).map_err(errno)
+    }
+
+    /// Replaces its fence with a sync_file's.
+    pub fn import_sync_file(&self, fence: BorrowedFd<'_>) -> Result<(), Errno> {
+        // drm's fd_to_syncobj() imports sync_files into new syncobjs only
+        let mut args = abi::SyncobjHandle {
+            handle: self.handle(),
+            flags: abi::SYNCOBJ_IMPORT_SYNC_FILE,
+            fd: fence.as_raw_fd(),
+            ..Default::default()
+        };
+        self.tegra.ioctl::<SYNCOBJ_FD_TO_HANDLE, _>(&mut args)
+    }
+}
+
+impl Drop for Syncobj {
+    fn drop(&mut self) {
+        let _ = self.tegra.destroy_syncobj(self.handle);
     }
 }
 
@@ -434,6 +501,7 @@ mod tests {
         assert_eq!(GEM_CREATE, 0xc0106440);
         assert_eq!(CHANNEL_OPEN, 0xc0186450);
         assert_eq!(CHANNEL_SUBMIT, 0xc0406454);
+        assert_eq!(SYNCOBJ_FD_TO_HANDLE, 0xc01864c2);
         assert_eq!(SYNCPOINT_ALLOCATE, 0xc0086460);
     }
 }

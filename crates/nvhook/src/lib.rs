@@ -27,3 +27,4 @@ mod init;
 mod nvhost;
 mod nvmap;
 mod stream;
+mod sync;
