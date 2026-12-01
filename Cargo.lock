@@ -80,6 +80,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dtor"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "915e80ae7aca23bef767ded8e4a763d0c912c2faaa8bfec1e66d505ebaceb254"
+dependencies = [
+ "link-section",
+ "linktime-proc-macro",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -142,11 +152,13 @@ dependencies = [
  "bytemuck",
  "ctor",
  "drm",
+ "dtor",
  "errno",
  "goblin",
  "libc",
  "log",
  "rustix",
+ "tracepoint",
 ]
 
 [[package]]
@@ -201,6 +213,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tracepoint"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5155adaef033445e459a15618c62c26aa1eecec5b2a8ec4d406267e6d521c804"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

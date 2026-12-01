@@ -261,3 +261,8 @@ fn init() {
     logger::init();
     install(false);
 }
+
+#[dtor::dtor(unsafe)]
+fn fini() {
+    logger::fini();
+}

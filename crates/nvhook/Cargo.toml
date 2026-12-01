@@ -16,3 +16,5 @@ log.workspace = true
 rustix.workspace = true
 bytemuck.workspace = true
 drm.workspace = true
+dtor.workspace = true
+tracepoint.workspace = true
