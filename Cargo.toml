@@ -20,4 +20,6 @@ goblin = { version = "0.10", default-features = false, features = ["elf32"] }
 errno = { version = "0.3", default-features = false, features = ["std"] }
 # release builds log nothing
 log = { version = "0.4", default-features = false, features = ["release_max_level_off"] }
-rustix = { version = "1", default-features = false, features = ["std", "fs", "stdio"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "mm", "param", "stdio"] }
+bytemuck = { version = "1", features = ["derive"] }
+drm = { version = "0.15", default-features = false }

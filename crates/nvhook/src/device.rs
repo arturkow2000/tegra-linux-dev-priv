@@ -3,11 +3,17 @@
 
 use std::ffi::c_int;
 
+use bytemuck::Pod;
 use rustix::{io::Errno, ioctl::Opcode};
 
 pub trait Device: Send + Sync {
     /// The device node, for messages.
     fn name(&self) -> &str;
+
+    /// Whether it's /dev/nvmap, which channels take with SET_NVMAP_FD.
+    fn is_nvmap(&self) -> bool {
+        false
+    }
 
     /// Returns the ioctl's result, or the errno to fail it with.
     fn ioctl(&self, request: Opcode, _arg: usize) -> Result<c_int, Errno> {
@@ -44,4 +50,14 @@ pub fn stub<T>(device: &str, what: &str) -> Result<T, Errno> {
 pub fn unknown_ioctl<T>(device: &str, request: Opcode) -> Result<T, Errno> {
     log::warn!("{device}: unknown ioctl 0x{request:08x}");
     Err(Errno::NOTTY)
+}
+
+/// The structure an ioctl's argument points to.
+pub fn arg<'a, T: Pod>(arg: usize) -> Result<&'a mut T, Errno> {
+    let ptr = arg as *mut T;
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(Errno::FAULT);
+    }
+    // SAFETY: the blobs pass a valid T for the request, and any bits are one
+    Ok(unsafe { &mut *ptr })
 }

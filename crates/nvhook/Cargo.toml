@@ -14,3 +14,5 @@ goblin.workspace = true
 errno.workspace = true
 log.workspace = true
 rustix.workspace = true
+bytemuck.workspace = true
+drm.workspace = true

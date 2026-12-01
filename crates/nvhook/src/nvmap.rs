@@ -1,28 +1,61 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! /dev/nvmap: memory handles. The ABI is the downstream R16 kernel's, see
-//! nvhost-compat/nvmap_abi.h; "unsigned long" fields are u32, the blobs being
-//! 32-bit.
+//! /dev/nvmap: memory handles, as Tegra DRM GEM objects. The ABI is the
+//! downstream R16 kernel's, see nvhost-compat/nvmap_abi.h; "unsigned long"
+//! fields are u32, the blobs being 32-bit.
+//!
+//! Handle values are process-wide IDs, so NVMAP_IOC_GET_ID returns the handle
+//! itself, like the kernel module. Requested cache attributes are ignored: GEM
+//! mappings are write-combined, which needs no cache maintenance.
+//!
+//! mmap() of /dev/nvmap only reserves address space; NVMAP_IOC_MMAP maps a
+//! handle's GEM object over the reservation.
 
-use std::ffi::c_int;
+use std::{
+    collections::BTreeMap,
+    ffi::c_int,
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
+use bytemuck::Pod;
 use rustix::{
     io::Errno,
     ioctl::{Opcode, opcode},
+    mm::{self, MapFlags, ProtFlags},
+    param::page_size,
 };
 
-use crate::device::{Device, stub, unknown_ioctl};
+use crate::{
+    device::{Device, arg, stub, unknown_ioctl},
+    drm::{Gem, Tegra},
+};
 
-// filled in as the ioctls get implemented
-#[allow(dead_code)]
 mod abi {
+    use bytemuck::{Pod, Zeroable};
+
+    pub const HEAP_SYSMEM: u32 = 1 << 31;
+    pub const HEAP_IOVMM: u32 = 1 << 30;
+    pub const HEAP_CARVEOUT_GENERIC: u32 = 1 << 0;
+
+    pub const PARAM_SIZE: u32 = 1;
+    pub const PARAM_ALIGNMENT: u32 = 2;
+    pub const PARAM_BASE: u32 = 3;
+    pub const PARAM_HEAP: u32 = 4;
+
+    pub const CACHE_OP_WB_INV: i32 = 2;
+
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct CreateHandle {
-        /// key (CLAIM), id (FROM_ID) or size (CREATE)
+        /// key (CLAIM), id (FROM_ID, GET_ID) or size (CREATE)
         pub value: u32,
         pub handle: u32,
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct AllocHandle {
         pub handle: u32,
         pub heap_mask: u32,
@@ -31,6 +64,7 @@ mod abi {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct MapCaller {
         pub handle: u32,
         pub offset: u32,
@@ -40,6 +74,7 @@ mod abi {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct RwHandle {
         pub addr: u32,
         pub handle: u32,
@@ -53,6 +88,7 @@ mod abi {
     /// With count == 1, handles is the handle itself and the address is
     /// returned in addr; otherwise both point to arrays.
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct PinHandle {
         pub handles: u32,
         pub addr: u32,
@@ -60,6 +96,7 @@ mod abi {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct HandleParam {
         pub handle: u32,
         pub param: u32,
@@ -67,6 +104,7 @@ mod abi {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct CacheOp {
         pub addr: u32,
         pub handle: u32,
@@ -90,31 +128,415 @@ const UNPIN_MULT: Opcode = opcode::write::<abi::PinHandle>(MAGIC, 11);
 const CACHE: Opcode = opcode::write::<abi::CacheOp>(MAGIC, 12);
 const GET_ID: Opcode = opcode::read_write::<abi::CreateHandle>(MAGIC, 13);
 
-pub struct Nvmap;
+/// Heaps a handle can be reported to come from, in order of preference.
+const HEAPS: [u32; 3] = [
+    abi::HEAP_CARVEOUT_GENERIC,
+    abi::HEAP_IOVMM,
+    abi::HEAP_SYSMEM,
+];
+
+/// Where fake pin addresses start, see [`Handle::pin_addr`].
+const PIN_BASE: u32 = 0x4000_0000;
+
+/// A handle's memory.
+pub struct Memory {
+    gem: Gem,
+    heap: u32,
+    align: u32,
+    /// Our own mapping for NVMAP_IOC_READ and WRITE, made at the first use.
+    cpu: OnceLock<Mapping>,
+}
+
+impl Memory {
+    pub fn gem(&self) -> &Gem {
+        &self.gem
+    }
+
+    /// A copy of `words` words at `offset`, through our own mapping.
+    pub fn words(&self, offset: u32, words: u32) -> Result<Vec<u32>, Errno> {
+        let cpu = self.cpu()?;
+        let end = (words as usize)
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(offset as usize));
+        if offset % 4 != 0 || end.is_none_or(|e| e > cpu.len) {
+            return Err(Errno::INVAL);
+        }
+        let start = (cpu.addr + offset as usize) as *const u32;
+        // SAFETY: within the mapping, checked above, aligned, and any bits
+        // are a u32; the blob may still write it, which only races the copy
+        Ok(unsafe { std::slice::from_raw_parts(start, words as usize) }.to_vec())
+    }
+
+    fn cpu(&self) -> Result<&Mapping, Errno> {
+        self.cpu.get_or_try_init(|| {
+            let tegra = self.gem.tegra();
+            let offset = self.gem.mmap_offset()?;
+            // SAFETY: a new mapping, nothing else is at its address
+            let addr = unsafe {
+                mm::mmap(
+                    std::ptr::null_mut(),
+                    self.gem.size(),
+                    ProtFlags::READ | ProtFlags::WRITE,
+                    MapFlags::SHARED,
+                    tegra,
+                    offset,
+                )
+            }?;
+            Ok(Mapping {
+                addr: addr as usize,
+                len: self.gem.size(),
+            })
+        })
+    }
+}
+
+/// A mapping of ours, unmapped on drop.
+struct Mapping {
+    addr: usize,
+    len: usize,
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: nothing refers to it anymore
+        let _ = unsafe { mm::munmap(self.addr as *mut _, self.len) };
+    }
+}
+
+pub struct Handle {
+    id: u32,
+    /// As requested by CREATE.
+    size: u32,
+    memory: OnceLock<Memory>,
+    pin_addr: OnceLock<u32>,
+}
+
+impl Handle {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn memory(&self) -> Option<&Memory> {
+        self.memory.get()
+    }
+
+    fn alloc_size(&self) -> usize {
+        (self.size as usize).next_multiple_of(page_size())
+    }
+
+    /// What PIN_MULT returns. The real addresses are filled in by host1x
+    /// through the relocations of submits, which the firewall requires for
+    /// every address register, so the blobs get made-up unique ones.
+    // shortcut: fake addresses, if the blobs ever use them in command streams
+    // the firewall rejects the submit and NvRmMemGetAddress needs a real one
+    fn pin_addr(&self) -> u32 {
+        static NEXT: AtomicU32 = AtomicU32::new(PIN_BASE);
+        let size = self.alloc_size() as u32;
+        *self
+            .pin_addr
+            .get_or_init(|| NEXT.fetch_add(size, Ordering::Relaxed))
+    }
+}
+
+/// Handles by made-up pin address, and their sizes.
+static PINS: Mutex<BTreeMap<u32, (u32, Weak<Handle>)>> = Mutex::new(BTreeMap::new());
+
+/// The handle a made-up pin address is in, and the offset in it.
+pub fn pinned(addr: u32) -> Option<(Arc<Handle>, u32)> {
+    let pins = PINS.lock().unwrap();
+    let (&start, (size, handle)) = pins.range(..=addr).next_back()?;
+    (addr - start < *size).then(|| handle.upgrade().map(|h| (h, addr - start)))?
+}
+
+/// Every handle by ID, for FROM_ID and submits; clients hold the references.
+static HANDLES: Mutex<BTreeMap<u32, Weak<Handle>>> = Mutex::new(BTreeMap::new());
+
+/// A handle by ID, whoever owns it.
+pub fn handle(id: u32) -> Option<Arc<Handle>> {
+    HANDLES.lock().unwrap().get(&id).and_then(Weak::upgrade)
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // IDs and pin addresses aren't reused
+        HANDLES.lock().unwrap().remove(&self.id);
+        if let Some(addr) = self.pin_addr.get() {
+            PINS.lock().unwrap().remove(addr);
+        }
+    }
+}
+
+/// Address space reserved by mmap() of /dev/nvmap, by address: its length
+/// and protection, for the handle NVMAP_IOC_MMAP maps there.
+static RESERVATIONS: Mutex<BTreeMap<usize, (usize, ProtFlags)>> = Mutex::new(BTreeMap::new());
+
+/// Forgets the reservations within an unmapped range.
+pub fn munmapped(addr: usize, len: usize) {
+    RESERVATIONS
+        .lock()
+        .unwrap()
+        .retain(|&a, _| a < addr || a >= addr.saturating_add(len));
+}
+
+/// One per open file: its references to handles, counting duplicates.
+#[derive(Default)]
+pub struct Nvmap {
+    refs: Mutex<BTreeMap<u32, (Arc<Handle>, u32)>>,
+}
+
+impl Nvmap {
+    fn get(&self, id: u32) -> Option<Arc<Handle>> {
+        self.refs.lock().unwrap().get(&id).map(|(h, _)| h.clone())
+    }
+
+    fn add_ref(&self, h: Arc<Handle>) {
+        self.refs.lock().unwrap().entry(h.id).or_insert((h, 0)).1 += 1;
+    }
+
+    fn create(&self, op: &mut abi::CreateHandle) -> Result<c_int, Errno> {
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+        if op.value == 0 {
+            return Err(Errno::INVAL);
+        }
+        let h = Arc::new(Handle {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            size: op.value,
+            memory: OnceLock::new(),
+            pin_addr: OnceLock::new(),
+        });
+        HANDLES.lock().unwrap().insert(h.id, Arc::downgrade(&h));
+        op.handle = h.id;
+        self.add_ref(h);
+        Ok(0)
+    }
+
+    fn dup_id(&self, op: &mut abi::CreateHandle) -> Result<c_int, Errno> {
+        let h = handle(op.value).ok_or(Errno::PERM)?;
+        if h.memory().is_none() {
+            return Err(Errno::INVAL);
+        }
+        op.handle = h.id;
+        self.add_ref(h);
+        Ok(0)
+    }
+
+    fn get_id(&self, op: &mut abi::CreateHandle) -> Result<c_int, Errno> {
+        op.value = self.get(op.handle).ok_or(Errno::PERM)?.id;
+        Ok(0)
+    }
+
+    fn free(&self, id: u32) -> Result<c_int, Errno> {
+        let mut refs = self.refs.lock().unwrap();
+        if let Some((_, dupes)) = refs.get_mut(&id) {
+            *dupes -= 1;
+            if *dupes == 0 {
+                refs.remove(&id);
+            }
+        }
+        Ok(0)
+    }
+
+    fn alloc(&self, op: &abi::AllocHandle) -> Result<c_int, Errno> {
+        if op.heap_mask == 0 || !(op.align == 0 || op.align.is_power_of_two()) {
+            return Err(Errno::INVAL);
+        }
+        // the IRAM and VPR carveouts aren't provided
+        let heap = HEAPS
+            .iter()
+            .map(|&h| op.heap_mask & h)
+            .find(|&h| h != 0)
+            .ok_or(Errno::NOMEM)?;
+        let h = self.get(op.handle).ok_or(Errno::INVAL)?;
+        h.memory.get_or_try_init(|| {
+            let gem = Tegra::get()?.gem_create(h.alloc_size())?;
+            log::debug!("handle {}: {} bytes, GEM {}", h.id, h.size, gem.handle());
+            // CMA aligns to the allocation's order, which covers sane alignments
+            Ok::<_, Errno>(Memory {
+                gem,
+                heap,
+                align: op.align.max(page_size() as u32),
+                cpu: OnceLock::new(),
+            })
+        })?;
+        Ok(0)
+    }
+
+    fn mmap_handle(&self, op: &abi::MapCaller) -> Result<c_int, Errno> {
+        let h = self.get(op.handle).ok_or(Errno::PERM)?;
+        // L4T rejects unallocated handles first
+        let mem = h.memory().ok_or(Errno::FAULT)?;
+        let (offset, length) = (op.offset as usize, op.length as usize);
+        if offset % page_size() != 0 {
+            return Err(Errno::FAULT);
+        }
+        if offset > mem.gem.size() || length > mem.gem.size() - offset {
+            return Err(Errno::ADDRNOTAVAIL);
+        }
+        let addr = op.addr as usize;
+        let prot = match RESERVATIONS.lock().unwrap().get(&addr) {
+            Some(&(len, prot)) if len == length => prot,
+            _ => return Err(Errno::PERM),
+        };
+        let gem_offset = mem.gem.mmap_offset()? + offset as u64;
+        // SAFETY: replaces the blob's reservation, which only it uses
+        unsafe {
+            mm::mmap(
+                addr as *mut _,
+                length,
+                prot,
+                MapFlags::SHARED | MapFlags::FIXED,
+                mem.gem.tegra(),
+                gem_offset,
+            )
+        }?;
+        Ok(0)
+    }
+
+    fn rw(&self, is_read: bool, op: &mut abi::RwHandle) -> Result<c_int, Errno> {
+        if op.handle == 0 || op.addr == 0 || op.count == 0 || op.elem_size == 0 {
+            return Err(Errno::INVAL);
+        }
+        let (elem, count) = (op.elem_size as usize, op.count as usize);
+        // the last element must end within the handle
+        let end = (op.hmem_stride as usize)
+            .checked_mul(count - 1)
+            .and_then(|e| e.checked_add(op.offset as usize))
+            .and_then(|e| e.checked_add(elem))
+            .ok_or(Errno::INVAL)?;
+        let h = self.get(op.handle).ok_or(Errno::PERM)?;
+        let mem = h.memory().ok_or(Errno::INVAL)?;
+        if end > mem.gem.size() {
+            return Err(Errno::INVAL);
+        }
+        let cpu = mem.cpu()?;
+        for i in 0..count {
+            let hmem = (cpu.addr + op.offset as usize + i * op.hmem_stride as usize) as *mut u8;
+            let user = (op.addr as usize + i * op.user_stride as usize) as *mut u8;
+            let (src, dst) = if is_read { (hmem, user) } else { (user, hmem) };
+            // SAFETY: within the handle, checked above, and the blob's
+            // buffer, which it sized for these strides
+            unsafe { std::ptr::copy(src, dst, elem) };
+        }
+        op.count = (elem * count) as u32;
+        Ok(0)
+    }
+
+    fn param(&self, op: &mut abi::HandleParam) -> Result<c_int, Errno> {
+        let h = self.get(op.handle).ok_or(Errno::INVAL)?;
+        let mem = h.memory();
+        op.result = match op.param {
+            abi::PARAM_SIZE => h.size,
+            abi::PARAM_ALIGNMENT => mem.map_or(0, |m| m.align),
+            // only valid while pinned downstream, and we have no address
+            abi::PARAM_BASE => u32::MAX,
+            abi::PARAM_HEAP => mem.map_or(0, |m| m.heap),
+            _ => return Err(Errno::INVAL),
+        };
+        Ok(0)
+    }
+
+    fn pin(&self, is_pin: bool, op: &mut abi::PinHandle) -> Result<c_int, Errno> {
+        // memory never moves and the addresses are made up: pinning is a lookup
+        let pin = |id: u32| -> Result<u32, Errno> {
+            let h = self.get(id).ok_or(Errno::PERM)?;
+            h.memory().ok_or(Errno::INVAL)?;
+            Ok(h.pin_addr())
+        };
+        match op.count {
+            0 => Err(Errno::INVAL),
+            _ if !is_pin => Ok(0),
+            1 => {
+                op.addr = pin(op.handles)?;
+                Ok(0)
+            }
+            n => {
+                let ids = user_slice::<u32>(op.handles, n)?;
+                let addrs = ids
+                    .iter()
+                    .map(|&id| pin(id))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if op.addr != 0 {
+                    user_slice::<u32>(op.addr, n)?.copy_from_slice(&addrs);
+                }
+                Ok(0)
+            }
+        }
+    }
+
+    fn cache(&self, op: &abi::CacheOp) -> Result<c_int, Errno> {
+        if op.handle == 0 || op.addr == 0 || !(0..=abi::CACHE_OP_WB_INV).contains(&op.op) {
+            return Err(Errno::INVAL);
+        }
+        self.get(op.handle).ok_or(Errno::FAULT)?;
+        Ok(0)
+    }
+}
+
+/// An array the blob passed by address.
+fn user_slice<'a, T: Pod>(addr: u32, len: u32) -> Result<&'a mut [T], Errno> {
+    let ptr = addr as usize as *mut T;
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(Errno::FAULT);
+    }
+    // SAFETY: the blob passes arrays of the length it gives
+    Ok(unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) })
+}
 
 impl Device for Nvmap {
     fn name(&self) -> &str {
         "nvmap"
     }
 
-    fn ioctl(&self, request: Opcode, _arg: usize) -> Result<c_int, Errno> {
+    fn is_nvmap(&self) -> bool {
+        true
+    }
+
+    fn ioctl(&self, request: Opcode, a: usize) -> Result<c_int, Errno> {
         let name = self.name();
         match request {
-            CREATE => stub(name, "CREATE"),
+            CREATE => self.create(arg(a)?),
             CLAIM => stub(name, "CLAIM"),
-            FROM_ID => stub(name, "FROM_ID"),
-            ALLOC => stub(name, "ALLOC"),
-            FREE => stub(name, "FREE"),
-            MMAP => stub(name, "MMAP"),
-            WRITE => stub(name, "WRITE"),
-            READ => stub(name, "READ"),
-            PARAM => stub(name, "PARAM"),
-            PIN_MULT => stub(name, "PIN_MULT"),
-            UNPIN_MULT => stub(name, "UNPIN_MULT"),
-            CACHE => stub(name, "CACHE"),
-            GET_ID => stub(name, "GET_ID"),
+            FROM_ID => self.dup_id(arg(a)?),
+            ALLOC => self.alloc(arg(a)?),
+            FREE => self.free(a as u32),
+            MMAP => self.mmap_handle(arg(a)?),
+            WRITE => self.rw(false, arg(a)?),
+            READ => self.rw(true, arg(a)?),
+            PARAM => self.param(arg(a)?),
+            PIN_MULT => self.pin(true, arg(a)?),
+            UNPIN_MULT => self.pin(false, arg(a)?),
+            CACHE => self.cache(arg(a)?),
+            GET_ID => self.get_id(arg(a)?),
             _ => unknown_ioctl(name, request),
         }
+    }
+
+    /// Reserves address space for NVMAP_IOC_MMAP.
+    fn mmap(
+        &self,
+        addr: usize,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        offset: i64,
+    ) -> Result<usize, Errno> {
+        // the handle is mapped from the start of the reservation, and private
+        // mappings would copy on write
+        if offset != 0 || flags & libc::MAP_SHARED == 0 {
+            return Err(Errno::INVAL);
+        }
+        let prot = ProtFlags::from_bits_retain(prot as u32);
+        // SAFETY: a new mapping, MAP_FIXED isn't passed on
+        let addr = unsafe {
+            mm::mmap_anonymous(
+                addr as *mut _,
+                len,
+                ProtFlags::empty(),
+                MapFlags::PRIVATE | MapFlags::NORESERVE,
+            )
+        }? as usize;
+        RESERVATIONS.lock().unwrap().insert(addr, (len, prot));
+        Ok(addr)
     }
 }
 

@@ -1,21 +1,36 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! /dev/nvhost-ctrl (syncpoints) and the /dev/nvhost-gr2d and gr3d channels
-//! (command submission). The ABI is the downstream R16 kernel's, see
-//! nvhost-compat/nvhost_abi.h.
+//! (command submission), on Tegra DRM's staging UAPI. The ABI is the
+//! downstream R16 kernel's, see nvhost-compat/nvhost_abi.h.
+//!
+//! Channels have syncpoints of their own, allocated from Tegra DRM, and wait
+//! bases that only exist for [`crate::stream`] to translate.
 
-use std::ffi::c_int;
+use std::{
+    collections::BTreeMap,
+    ffi::c_int,
+    sync::{Arc, Mutex, Weak},
+};
 
+use bytemuck::Pod;
 use rustix::{
     io::Errno,
     ioctl::{Opcode, opcode},
 };
 
-use crate::device::{Device, stub, unknown_ioctl};
+use crate::{
+    device::{Device, arg, stub, unknown_ioctl},
+    drm::{self, Gem, Tegra},
+    hooks,
+    nvmap::{self, Handle},
+    stream::{Cmd, Gather, Relocs, Target, Translator},
+};
 
-// filled in as the ioctls get implemented
-#[allow(dead_code)]
 mod abi {
+    use bytemuck::{Pod, Zeroable};
+
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct GetParam {
         pub value: u32,
     }
@@ -23,6 +38,7 @@ mod abi {
     /// SUBMIT_EXT; write() then takes the cmdbufs, relocs, waitchks and,
     /// from version 2, reloc shifts.
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct SubmitHdrExt {
         pub syncpt_id: u32,
         pub syncpt_incrs: u32,
@@ -34,44 +50,86 @@ mod abi {
         pub pad: [u32; 5],
     }
 
+    pub const SUBMIT_VERSION_V2: u32 = 2;
+
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    pub struct Cmdbuf {
+        pub mem: u32,
+        pub offset: u32,
+        pub words: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    pub struct Reloc {
+        pub cmdbuf_mem: u32,
+        pub cmdbuf_offset: u32,
+        pub target: u32,
+        pub target_offset: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    pub struct RelocShift {
+        pub shift: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    pub struct Waitchk {
+        pub mem: u32,
+        pub offset: u32,
+        pub syncpt_id: u32,
+        pub thresh: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct SetNvmapFd {
         pub fd: u32,
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct Read3dReg {
         pub offset: u32,
         pub value: u32,
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct ClkRate {
         pub rate: u64,
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct SetTimeout {
         pub timeout: u32,
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct SetPriority {
         pub priority: u32,
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct SyncptRead {
         pub id: u32,
         pub value: u32,
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct SyncptIncr {
         pub id: u32,
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct SyncptWait {
         pub id: u32,
         pub thresh: u32,
@@ -79,6 +137,7 @@ mod abi {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct SyncptWaitex {
         pub id: u32,
         pub thresh: u32,
@@ -87,12 +146,14 @@ mod abi {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct ModuleMutex {
         pub id: u32,
         pub lock: u32,
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
     pub struct ModuleRegrdwr {
         pub id: u32,
         pub num_offsets: u32,
@@ -127,56 +188,531 @@ const CHANNEL_SET_TIMEOUT: Opcode = opcode::write::<abi::SetTimeout>(MAGIC, 11);
 const CHANNEL_GET_TIMEDOUT: Opcode = opcode::read::<abi::GetParam>(MAGIC, 12);
 const CHANNEL_SET_PRIORITY: Opcode = opcode::write::<abi::SetPriority>(MAGIC, 13);
 
-/// /dev/nvhost-ctrl
-pub struct Ctrl;
+/// The highest value queued for each syncpoint we incremented: by jobs, or
+/// by the CPU for client managed ones. Downstream exposed it in sysfs.
+static MAXES: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+
+fn set_max(id: u32, value: u32) {
+    MAXES.lock().unwrap().insert(id, value);
+}
+
+/// /sys/bus/nvhost/devices/host1x/syncpt/<id>/max, its value when opened.
+pub struct SyncptMax {
+    text: Vec<u8>,
+    pos: Mutex<usize>,
+}
+
+impl SyncptMax {
+    pub fn open(id: u32) -> Result<Self, Errno> {
+        let max = MAXES.lock().unwrap().get(&id).copied();
+        // never incremented by us, it's at its max
+        let max = match max {
+            Some(max) => max,
+            None => Tegra::get()?.syncpt_read(id)?,
+        };
+        Ok(Self {
+            text: format!("{max}\n").into_bytes(),
+            pos: Mutex::new(0),
+        })
+    }
+}
+
+impl Device for SyncptMax {
+    fn name(&self) -> &str {
+        "syncpt max"
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        let mut pos = self.pos.lock().unwrap();
+        let rest = &self.text[*pos..];
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        *pos += n;
+        Ok(n)
+    }
+}
+
+/// /dev/nvhost-ctrl. Syncpoints are global, any can be read and waited for.
+pub struct Ctrl {
+    tegra: &'static Tegra,
+}
+
+impl Ctrl {
+    pub fn open() -> Result<Self, Errno> {
+        Ok(Self {
+            tegra: Tegra::get()?,
+        })
+    }
+
+    /// The timeout is in ms, negative waits forever and 0 only checks.
+    /// EAGAIN on timeout. SYNCPT_WAIT shares the layout, without the value.
+    fn waitex(&self, args: &mut abi::SyncptWaitex) -> Result<c_int, Errno> {
+        let timeout = u32::try_from(args.timeout).unwrap_or(drm::NO_TIMEOUT);
+        args.value = self.tegra.syncpt_wait(args.id, args.thresh, timeout)?;
+        Ok(0)
+    }
+}
 
 impl Device for Ctrl {
     fn name(&self) -> &str {
         "nvhost-ctrl"
     }
 
-    fn ioctl(&self, request: Opcode, _arg: usize) -> Result<c_int, Errno> {
+    fn ioctl(&self, request: Opcode, a: usize) -> Result<c_int, Errno> {
         let name = self.name();
         match request {
-            CTRL_SYNCPT_READ => stub(name, "SYNCPT_READ"),
-            CTRL_SYNCPT_INCR => stub(name, "SYNCPT_INCR"),
-            CTRL_SYNCPT_WAIT => stub(name, "SYNCPT_WAIT"),
+            CTRL_SYNCPT_READ => {
+                let args: &mut abi::SyncptRead = arg(a)?;
+                args.value = self.tegra.syncpt_read(args.id)?;
+                Ok(0)
+            }
+            CTRL_SYNCPT_INCR => {
+                let args: &mut abi::SyncptIncr = arg(a)?;
+                // the max follows, like downstream's for client managed ones
+                let mut maxes = MAXES.lock().unwrap();
+                self.tegra.syncpt_incr(args.id)?;
+                if let Some(max) = maxes.get_mut(&args.id) {
+                    *max = max.wrapping_add(1);
+                } else {
+                    maxes.insert(args.id, self.tegra.syncpt_read(args.id)?);
+                }
+                Ok(0)
+            }
+            CTRL_SYNCPT_WAIT => {
+                let args: &mut abi::SyncptWait = arg(a)?;
+                let mut ex = abi::SyncptWaitex {
+                    id: args.id,
+                    thresh: args.thresh,
+                    timeout: args.timeout,
+                    value: 0,
+                };
+                self.waitex(&mut ex)
+            }
+            CTRL_SYNCPT_WAITEX => self.waitex(arg(a)?),
             CTRL_MODULE_MUTEX => stub(name, "MODULE_MUTEX"),
             CTRL_MODULE_REGRDWR => stub(name, "MODULE_REGRDWR"),
-            CTRL_SYNCPT_WAITEX => stub(name, "SYNCPT_WAITEX"),
-            CTRL_GET_VERSION => stub(name, "GET_VERSION"),
+            CTRL_GET_VERSION => {
+                arg::<abi::GetParam>(a)?.value = abi::SUBMIT_VERSION_V2;
+                Ok(0)
+            }
             _ => unknown_ioctl(name, request),
         }
     }
 }
 
-/// A channel of an engine, /dev/nvhost-gr2d or /dev/nvhost-gr3d. Submits are
-/// a SUBMIT_EXT ioctl, write() of its payload and FLUSH.
+/// The engines with channels.
+#[derive(Clone, Copy)]
+pub enum Engine {
+    Gr2d,
+    Gr3d,
+}
+
+impl Engine {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gr2d => "nvhost-gr2d",
+            Self::Gr3d => "nvhost-gr3d",
+        }
+    }
+
+    /// The host1x class, which Tegra DRM opens channels by.
+    fn class(self) -> u32 {
+        match self {
+            Self::Gr2d => 0x51,
+            Self::Gr3d => 0x60,
+        }
+    }
+
+    /// The wait base the blobs get, never 0, which they take for none.
+    /// Translated away, see [`crate::stream`].
+    fn wait_base(self) -> u32 {
+        match self {
+            Self::Gr2d => 2,
+            Self::Gr3d => 1,
+        }
+    }
+}
+
+/// A submit being received: the header from SUBMIT_EXT, then the arrays it
+/// announced, filled by write().
+struct Submit {
+    hdr: abi::SubmitHdrExt,
+    cmdbufs: Vec<abi::Cmdbuf>,
+    relocs: Vec<abi::Reloc>,
+    waitchks: Vec<abi::Waitchk>,
+    shifts: Vec<abi::RelocShift>,
+    num_shifts: usize,
+}
+
+impl Submit {
+    fn complete(&self) -> bool {
+        self.cmdbufs.len() == self.hdr.num_cmdbufs as usize
+            && self.relocs.len() == self.hdr.num_relocs as usize
+            && self.waitchks.len() == self.hdr.num_waitchks as usize
+            && self.shifts.len() == self.num_shifts
+    }
+
+    /// Takes as many whole entries as `buf` has and the array still expects.
+    fn fill<T: Pod>(array: &mut Vec<T>, total: usize, buf: &mut &[u8]) -> usize {
+        let size = size_of::<T>();
+        let n = (buf.len() / size).min(total - array.len());
+        let (taken, rest) = buf.split_at(n * size);
+        array.extend(
+            taken
+                .chunks_exact(size)
+                .map(bytemuck::pod_read_unaligned::<T>),
+        );
+        *buf = rest;
+        n
+    }
+
+    /// Takes entries in order: cmdbufs, relocs, waitchks, then reloc shifts
+    /// for V2. Returns the bytes taken, a trailing partial entry isn't.
+    fn write(&mut self, mut buf: &[u8]) -> Result<usize, Errno> {
+        let len = buf.len();
+        while !buf.is_empty() {
+            let taken = if self.cmdbufs.len() < self.hdr.num_cmdbufs as usize {
+                Self::fill(&mut self.cmdbufs, self.hdr.num_cmdbufs as usize, &mut buf)
+            } else if self.relocs.len() < self.hdr.num_relocs as usize {
+                Self::fill(&mut self.relocs, self.hdr.num_relocs as usize, &mut buf)
+            } else if self.waitchks.len() < self.hdr.num_waitchks as usize {
+                Self::fill(&mut self.waitchks, self.hdr.num_waitchks as usize, &mut buf)
+            } else if self.shifts.len() < self.num_shifts {
+                Self::fill(&mut self.shifts, self.num_shifts, &mut buf)
+            } else {
+                // more than the header announced
+                return Err(Errno::IO);
+            };
+            if taken == 0 {
+                break;
+            }
+        }
+        Ok(len - buf.len())
+    }
+}
+
+#[derive(Default)]
+struct State {
+    nvmap_set: bool,
+    submit: Option<Submit>,
+    /// Handles mapped for the engine, unmapped once freed.
+    mappings: BTreeMap<u32, (Weak<Handle>, u32)>,
+}
+
+/// A channel of an engine, /dev/nvhost-gr2d or /dev/nvhost-gr3d, one per
+/// open. Submits are a SUBMIT_EXT ioctl, write() of its payload and FLUSH.
 pub struct Channel {
-    name: &'static str,
+    engine: Engine,
+    tegra: &'static Tegra,
+    context: u32,
+    /// The job syncpoint. The 2D blobs want a second one, like downstream's
+    /// 2D_1, which they increment from the CPU.
+    syncpt: u32,
+    syncpt1: Option<u32>,
+    /// What address 0 is relocated to, see [`crate::stream`].
+    scratch: (Gem, u32),
+    state: Mutex<State>,
 }
 
 impl Channel {
-    pub fn new(name: &'static str) -> Self {
-        Self { name }
+    pub fn open(engine: Engine) -> Result<Self, Errno> {
+        let tegra = Tegra::get()?;
+        let context = tegra.channel_open(engine.class())?;
+        let cleanup = |e: Errno| {
+            let _ = tegra.channel_close(context);
+            e
+        };
+        let syncpt = tegra.syncpoint_allocate().map_err(cleanup)?;
+        let syncpt1 = match engine {
+            Engine::Gr2d => Some(tegra.syncpoint_allocate().map_err(|e| {
+                let _ = tegra.syncpoint_free(syncpt);
+                cleanup(e)
+            })?),
+            Engine::Gr3d => None,
+        };
+        // from here on, drop cleans up
+        let scratch = tegra.gem_create(rustix::param::page_size());
+        let channel = |scratch| Self {
+            engine,
+            tegra,
+            context,
+            syncpt,
+            syncpt1,
+            scratch,
+            state: Mutex::default(),
+        };
+        let scratch =
+            match scratch.and_then(|gem| Ok((tegra.channel_map(context, gem.handle())?, gem))) {
+                Ok((mapping, gem)) => (gem, mapping),
+                Err(e) => {
+                    let _ = tegra.channel_close(context);
+                    let _ = tegra.syncpoint_free(syncpt);
+                    if let Some(id) = syncpt1 {
+                        let _ = tegra.syncpoint_free(id);
+                    }
+                    return Err(e);
+                }
+            };
+        let channel = channel(scratch);
+        log::debug!(
+            "{}: context {context}, syncpoints {syncpt} {syncpt1:?}",
+            engine.name()
+        );
+        Ok(channel)
+    }
+
+    fn owns_syncpt(&self, id: u32) -> bool {
+        id == self.syncpt || Some(id) == self.syncpt1
+    }
+
+    fn get_syncpoints(&self, args: &mut abi::GetParam) -> Result<c_int, Errno> {
+        // a 32-bit mask, enough for Tegra20 and Tegra30
+        let bit = |id: u32| 1u32.checked_shl(id).ok_or(Errno::INVAL);
+        // the blobs take the lowest bit for the syncpoint with the wait base
+        if self.syncpt1.is_some_and(|id1| id1 < self.syncpt) {
+            log::warn!(
+                "{}: syncpoint {:?} is below {}",
+                self.engine.name(),
+                self.syncpt1,
+                self.syncpt
+            );
+            return Err(Errno::INVAL);
+        }
+        args.value = bit(self.syncpt)? | self.syncpt1.map_or(Ok(0), bit)?;
+        Ok(0)
+    }
+
+    fn set_nvmap_fd(&self, args: &abi::SetNvmapFd) -> Result<c_int, Errno> {
+        let is_nvmap = hooks::device(args.fd as c_int).is_some_and(|d| d.is_nvmap());
+        if !is_nvmap {
+            log::warn!(
+                "{}: SET_NVMAP_FD of fd {}, not /dev/nvmap",
+                self.engine.name(),
+                args.fd
+            );
+            return Err(Errno::BADF);
+        }
+        self.state.lock().unwrap().nvmap_set = true;
+        Ok(0)
+    }
+
+    fn submit_ext(&self, hdr: &abi::SubmitHdrExt) -> Result<c_int, Errno> {
+        let mut state = self.state.lock().unwrap();
+        // a complete but unflushed submit is replaced, like downstream
+        if state.submit.take().is_some_and(|s| !s.complete()) {
+            log::warn!("{}: submit out of sync", self.engine.name());
+            return Err(Errno::IO);
+        }
+        if hdr.submit_version > abi::SUBMIT_VERSION_V2 {
+            return Err(Errno::INVAL);
+        }
+        if hdr.num_cmdbufs == 0 || !self.owns_syncpt(hdr.syncpt_id) {
+            return Err(Errno::IO);
+        }
+        if !state.nvmap_set {
+            return Err(Errno::FAULT);
+        }
+        log::trace!(
+            "{}: submit v{} syncpt {} incrs {} cmdbufs {} relocs {} waitchks {}",
+            self.engine.name(),
+            hdr.submit_version,
+            hdr.syncpt_id,
+            hdr.syncpt_incrs,
+            hdr.num_cmdbufs,
+            hdr.num_relocs,
+            hdr.num_waitchks
+        );
+        state.submit = Some(Submit {
+            hdr: *hdr,
+            cmdbufs: Vec::new(),
+            relocs: Vec::new(),
+            waitchks: Vec::new(),
+            shifts: Vec::new(),
+            num_shifts: if hdr.submit_version >= abi::SUBMIT_VERSION_V2 {
+                hdr.num_relocs as usize
+            } else {
+                0
+            },
+        });
+        Ok(0)
+    }
+
+    /// The blobs' gathers, with their relocations by word.
+    fn gathers(submit: &Submit) -> Result<Vec<(Vec<u32>, Relocs)>, Errno> {
+        let handle = |id: u32| {
+            nvmap::handle(id)
+                .filter(|h| h.memory().is_some())
+                .ok_or(Errno::NOENT)
+        };
+        let mut gathers = submit
+            .cmdbufs
+            .iter()
+            .map(|c| {
+                let h = handle(c.mem)?;
+                Ok((
+                    h.memory().unwrap().words(c.offset, c.words)?,
+                    BTreeMap::new(),
+                ))
+            })
+            .collect::<Result<Vec<_>, Errno>>()?;
+        for (i, r) in submit.relocs.iter().enumerate() {
+            // the gather the word is in, several may share a buffer
+            let (g, c) = submit
+                .cmdbufs
+                .iter()
+                .enumerate()
+                .find(|(_, c)| {
+                    c.mem == r.cmdbuf_mem
+                        && r.cmdbuf_offset >= c.offset
+                        && (r.cmdbuf_offset - c.offset) / 4 < c.words
+                })
+                .ok_or(Errno::INVAL)?;
+            let word = ((r.cmdbuf_offset - c.offset) / 4) as usize;
+            let shift = submit.shifts.get(i).map_or(0, |s| s.shift);
+            gathers[g]
+                .1
+                .insert(word, (handle(r.target)?, r.target_offset, shift));
+        }
+        Ok(gathers)
+    }
+
+    /// The engine's mapping of a handle, made at its first use.
+    fn mapping(
+        &self,
+        mappings: &mut BTreeMap<u32, (Weak<Handle>, u32)>,
+        h: &Arc<Handle>,
+    ) -> Result<u32, Errno> {
+        if let Some((_, m)) = mappings.get(&h.id()).filter(|(w, _)| w.strong_count() > 0) {
+            return Ok(*m);
+        }
+        let gem = h.memory().ok_or(Errno::INVAL)?.gem().handle();
+        let m = self.tegra.channel_map(self.context, gem)?;
+        mappings.insert(h.id(), (Arc::downgrade(h), m));
+        Ok(m)
+    }
+
+    /// Queues the received submit as a Tegra DRM job, its streams translated
+    /// by [`crate::stream`], returns the syncpoint value it ends at as the fence.
+    /// Waitchks are dropped: they only turned waits for expired thresholds
+    /// into no-ops, which the waits are anyway.
+    fn flush(&self, args: &mut abi::GetParam) -> Result<c_int, Errno> {
+        let name = self.engine.name();
+        let mut state = self.state.lock().unwrap();
+        // the submit is consumed whether it works or not
+        let Some(submit) = state.submit.take().filter(Submit::complete) else {
+            log::warn!("{name}: flush out of sync");
+            return Err(Errno::FAULT);
+        };
+        let gathers = Self::gathers(&submit)?;
+        let tr = Translator {
+            class: self.engine.class(),
+            syncpt: submit.hdr.syncpt_id,
+            base: self.engine.wait_base(),
+        };
+        let job = tr
+            .translate(
+                &gathers
+                    .iter()
+                    .map(|(w, r)| Gather {
+                        words: w,
+                        relocs: r,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .inspect_err(|_| log::warn!("{name}: can't translate the submit"))?;
+
+        let bufs = job
+            .relocs
+            .iter()
+            .map(|r| {
+                let mapping = match &r.target {
+                    Target::Handle(h) => self.mapping(&mut state.mappings, h)?,
+                    Target::Scratch => self.scratch.1,
+                };
+                Ok(drm::abi::SubmitBuf {
+                    mapping,
+                    flags: 0,
+                    target_offset: r.offset.into(),
+                    gather_offset_words: r.word,
+                    shift: r.shift,
+                })
+            })
+            .collect::<Result<Vec<_>, Errno>>()?;
+        let cmds: Vec<_> = job
+            .cmds
+            .iter()
+            .map(|c| {
+                let (kind, data) = match *c {
+                    Cmd::Gather(words) => (drm::abi::SUBMIT_CMD_GATHER_UPTR, [words, 0, 0, 0]),
+                    Cmd::Wait { syncpt, value } => {
+                        (drm::abi::SUBMIT_CMD_WAIT_SYNCPT, [syncpt, value, 0, 0])
+                    }
+                    Cmd::WaitRelative { syncpt, value } => (
+                        drm::abi::SUBMIT_CMD_WAIT_SYNCPT_RELATIVE,
+                        [syncpt, value, 0, 0],
+                    ),
+                };
+                drm::abi::SubmitCmd {
+                    kind,
+                    flags: 0,
+                    data,
+                }
+            })
+            .collect();
+        args.value = self
+            .tegra
+            .channel_submit(
+                self.context,
+                submit.hdr.syncpt_id,
+                submit.hdr.syncpt_incrs,
+                &bufs,
+                &cmds,
+                &job.words,
+            )
+            .inspect_err(|e| log::warn!("{name}: submit failed: {e}"))?;
+        log::trace!("{name}: flushed, fence {}", args.value);
+        set_max(submit.hdr.syncpt_id, args.value);
+
+        // jobs hold the mappings they use
+        state.mappings.retain(|_, (h, m)| {
+            h.strong_count() > 0 || {
+                let _ = self.tegra.channel_unmap(self.context, *m);
+                false
+            }
+        });
+        Ok(0)
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        // mappings go with the channel
+        let _ = self.tegra.channel_close(self.context);
+        let _ = self.tegra.syncpoint_free(self.syncpt);
+        if let Some(id) = self.syncpt1 {
+            let _ = self.tegra.syncpoint_free(id);
+        }
     }
 }
 
 impl Device for Channel {
     fn name(&self) -> &str {
-        self.name
+        self.engine.name()
     }
 
-    fn ioctl(&self, request: Opcode, _arg: usize) -> Result<c_int, Errno> {
+    fn ioctl(&self, request: Opcode, a: usize) -> Result<c_int, Errno> {
         let name = self.name();
         match request {
-            CHANNEL_FLUSH => stub(name, "FLUSH"),
-            CHANNEL_GET_SYNCPOINTS => stub(name, "GET_SYNCPOINTS"),
-            CHANNEL_GET_WAITBASES => stub(name, "GET_WAITBASES"),
+            CHANNEL_FLUSH => self.flush(arg(a)?),
+            CHANNEL_GET_SYNCPOINTS => self.get_syncpoints(arg(a)?),
+            CHANNEL_GET_WAITBASES => {
+                arg::<abi::GetParam>(a)?.value = 1 << self.engine.wait_base();
+                Ok(0)
+            }
             CHANNEL_GET_MODMUTEXES => stub(name, "GET_MODMUTEXES"),
-            CHANNEL_SET_NVMAP_FD => stub(name, "SET_NVMAP_FD"),
+            CHANNEL_SET_NVMAP_FD => self.set_nvmap_fd(arg(a)?),
             CHANNEL_NULL_KICKOFF => stub(name, "NULL_KICKOFF"),
-            CHANNEL_SUBMIT_EXT => stub(name, "SUBMIT_EXT"),
+            CHANNEL_SUBMIT_EXT => self.submit_ext(arg(a)?),
             CHANNEL_READ_3D_REG => stub(name, "READ_3D_REG"),
             CHANNEL_GET_CLK_RATE => stub(name, "GET_CLK_RATE"),
             CHANNEL_SET_CLK_RATE => stub(name, "SET_CLK_RATE"),
@@ -185,6 +721,16 @@ impl Device for Channel {
             CHANNEL_SET_PRIORITY => stub(name, "SET_PRIORITY"),
             _ => unknown_ioctl(name, request),
         }
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
+        let mut state = self.state.lock().unwrap();
+        let result = state.submit.as_mut().ok_or(Errno::IO)?.write(buf);
+        if result.is_err() {
+            log::warn!("{}: submit write error", self.engine.name());
+            state.submit = None;
+        }
+        result
     }
 }
 

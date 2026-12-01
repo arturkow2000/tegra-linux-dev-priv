@@ -1,0 +1,411 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Tegra DRM, through the render node: GEM objects, channels, syncpoints and
+//! job submission of the staging UAPI (include/uapi/drm/tegra_drm.h). One
+//! DRM file per process, shared by all emulated files, so GEM handles and
+//! syncpoints are valid in every submit.
+//!
+//! Jobs go through the new channel UAPI: it takes gathers from memory, which
+//! we rewrite, and relative syncpoint waits. The legacy SUBMIT's firewall
+//! mismatches relocations of gathers that don't start their buffer.
+//! Syncpoints are read, incremented and waited for with the legacy ioctls,
+//! which take any syncpoint.
+
+use std::{
+    fs,
+    num::NonZeroU32,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    sync::OnceLock,
+};
+
+use drm::{buffer, control::Device as _};
+use rustix::{
+    fs::{Mode, OFlags},
+    io::Errno,
+    ioctl::{self, Opcode, Updater, opcode},
+};
+
+pub mod abi {
+    use bytemuck::{Pod, Zeroable};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct GemCreate {
+        pub size: u64,
+        pub flags: u32,
+        pub handle: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct GemMmap {
+        pub handle: u32,
+        pub pad: u32,
+        pub offset: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct SyncptIncr {
+        pub id: u32,
+        pub pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct SyncptWait {
+        pub id: u32,
+        pub thresh: u32,
+        pub timeout: u32,
+        pub value: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct ChannelOpen {
+        pub host1x_class: u32,
+        pub flags: u32,
+        pub context: u32,
+        pub version: u32,
+        pub capabilities: u32,
+        pub padding: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct ChannelClose {
+        pub context: u32,
+        pub padding: u32,
+    }
+
+    pub const CHANNEL_MAP_READ_WRITE: u32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct ChannelMap {
+        pub context: u32,
+        pub handle: u32,
+        pub flags: u32,
+        pub mapping: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct ChannelUnmap {
+        pub context: u32,
+        pub mapping: u32,
+    }
+
+    /// A relocation: the mapping's address plus target_offset, shifted, is
+    /// written to the gather data at gather_offset_words.
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct SubmitBuf {
+        pub mapping: u32,
+        pub flags: u32,
+        pub target_offset: u64,
+        pub gather_offset_words: u32,
+        pub shift: u32,
+    }
+
+    pub const SUBMIT_CMD_GATHER_UPTR: u32 = 0;
+    pub const SUBMIT_CMD_WAIT_SYNCPT: u32 = 1;
+    pub const SUBMIT_CMD_WAIT_SYNCPT_RELATIVE: u32 = 2;
+
+    /// For GATHER_UPTR, data[0] is the words, taken in order from the gather
+    /// data. For the waits, the syncpoint and value.
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct SubmitCmd {
+        pub kind: u32,
+        pub flags: u32,
+        pub data: [u32; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct SubmitSyncpt {
+        pub id: u32,
+        pub flags: u32,
+        pub increments: u32,
+        pub value: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct ChannelSubmit {
+        pub context: u32,
+        pub num_bufs: u32,
+        pub num_cmds: u32,
+        pub gather_data_words: u32,
+        pub bufs_ptr: u64,
+        pub cmds_ptr: u64,
+        pub gather_data_ptr: u64,
+        pub syncobj_in: u32,
+        pub syncobj_out: u32,
+        pub syncpt: SubmitSyncpt,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct SyncpointAllocate {
+        pub id: u32,
+        pub padding: u32,
+    }
+}
+
+const fn drm_iowr<T>(nr: u8) -> Opcode {
+    // DRM_COMMAND_BASE
+    opcode::read_write::<T>(b'd', 0x40 + nr)
+}
+
+const GEM_CREATE: Opcode = drm_iowr::<abi::GemCreate>(0x00);
+const GEM_MMAP: Opcode = drm_iowr::<abi::GemMmap>(0x01);
+const SYNCPT_INCR: Opcode = drm_iowr::<abi::SyncptIncr>(0x03);
+const SYNCPT_WAIT: Opcode = drm_iowr::<abi::SyncptWait>(0x04);
+const CHANNEL_OPEN: Opcode = drm_iowr::<abi::ChannelOpen>(0x10);
+const CHANNEL_CLOSE: Opcode = drm_iowr::<abi::ChannelClose>(0x11);
+const CHANNEL_MAP: Opcode = drm_iowr::<abi::ChannelMap>(0x12);
+const CHANNEL_UNMAP: Opcode = drm_iowr::<abi::ChannelUnmap>(0x13);
+const CHANNEL_SUBMIT: Opcode = drm_iowr::<abi::ChannelSubmit>(0x14);
+const SYNCPOINT_ALLOCATE: Opcode = drm_iowr::<abi::SyncpointAllocate>(0x20);
+const SYNCPOINT_FREE: Opcode = drm_iowr::<abi::SyncpointAllocate>(0x21);
+
+/// DRM_TEGRA_NO_TIMEOUT
+pub const NO_TIMEOUT: u32 = u32::MAX;
+
+pub struct Tegra {
+    fd: OwnedFd,
+}
+
+impl AsFd for Tegra {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl drm::Device for Tegra {}
+impl drm::control::Device for Tegra {}
+
+fn errno(e: std::io::Error) -> Errno {
+    Errno::from_io_error(&e).unwrap_or(Errno::IO)
+}
+
+impl Tegra {
+    /// The process's Tegra DRM render node, opened at the first use.
+    pub fn get() -> Result<&'static Self, Errno> {
+        static TEGRA: OnceLock<Result<Tegra, Errno>> = OnceLock::new();
+        TEGRA.get_or_init(Self::open).as_ref().map_err(|e| *e)
+    }
+
+    fn open() -> Result<Self, Errno> {
+        let mut nodes: Vec<_> = fs::read_dir("/dev/dri")
+            .map_err(errno)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("renderD"))
+            })
+            .collect();
+        nodes.sort();
+        for path in nodes {
+            let Ok(fd) = rustix::fs::open(&path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
+            else {
+                continue;
+            };
+            let tegra = Self { fd };
+            if drm::Device::get_driver(&tegra).is_ok_and(|d| d.name() == "tegra") {
+                log::debug!("Tegra DRM at {}", path.display());
+                return Ok(tegra);
+            }
+        }
+        log::warn!("no Tegra DRM render node");
+        Err(Errno::NODEV)
+    }
+
+    fn ioctl<const OP: Opcode, T>(&self, arg: &mut T) -> Result<(), Errno> {
+        loop {
+            // SAFETY: OP takes a T, read and written by the kernel
+            match unsafe { ioctl::ioctl(&self.fd, Updater::<OP, T>::new(arg)) } {
+                Err(Errno::INTR) => continue,
+                r => return r,
+            }
+        }
+    }
+
+    /// A new GEM object of `size` bytes.
+    pub fn gem_create(&'static self, size: usize) -> Result<Gem, Errno> {
+        let mut args = abi::GemCreate {
+            size: size as u64,
+            ..Default::default()
+        };
+        self.ioctl::<GEM_CREATE, _>(&mut args)?;
+        let handle = NonZeroU32::new(args.handle).ok_or(Errno::IO)?;
+        Ok(Gem {
+            tegra: self,
+            handle,
+            size,
+        })
+    }
+
+    /// The syncpoint's value from the hardware, not the last one seen.
+    pub fn syncpt_read(&self, id: u32) -> Result<u32, Errno> {
+        // a wait that doesn't, it loads the value and returns it even when
+        // the threshold isn't reached
+        let mut args = abi::SyncptWait {
+            id,
+            thresh: 0,
+            timeout: 0,
+            value: 0,
+        };
+        match self.ioctl::<SYNCPT_WAIT, _>(&mut args) {
+            Ok(()) | Err(Errno::AGAIN) => Ok(args.value),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn syncpt_incr(&self, id: u32) -> Result<(), Errno> {
+        self.ioctl::<SYNCPT_INCR, _>(&mut abi::SyncptIncr { id, pad: 0 })
+    }
+
+    /// Waits up to `timeout` ms (or [`NO_TIMEOUT`]) for the syncpoint to reach
+    /// `thresh`, returns its value. EAGAIN on timeout.
+    pub fn syncpt_wait(&self, id: u32, thresh: u32, timeout: u32) -> Result<u32, Errno> {
+        let mut args = abi::SyncptWait {
+            id,
+            thresh,
+            timeout,
+            value: 0,
+        };
+        self.ioctl::<SYNCPT_WAIT, _>(&mut args)?;
+        Ok(args.value)
+    }
+
+    /// A channel to the engine of host1x class `class`, as a context.
+    pub fn channel_open(&self, class: u32) -> Result<u32, Errno> {
+        let mut args = abi::ChannelOpen {
+            host1x_class: class,
+            ..Default::default()
+        };
+        self.ioctl::<CHANNEL_OPEN, _>(&mut args)?;
+        Ok(args.context)
+    }
+
+    pub fn channel_close(&self, context: u32) -> Result<(), Errno> {
+        self.ioctl::<CHANNEL_CLOSE, _>(&mut abi::ChannelClose {
+            context,
+            padding: 0,
+        })
+    }
+
+    /// Maps a GEM object for the channel's engine, returns the mapping.
+    pub fn channel_map(&self, context: u32, gem: u32) -> Result<u32, Errno> {
+        let mut args = abi::ChannelMap {
+            context,
+            handle: gem,
+            flags: abi::CHANNEL_MAP_READ_WRITE,
+            mapping: 0,
+        };
+        self.ioctl::<CHANNEL_MAP, _>(&mut args)?;
+        Ok(args.mapping)
+    }
+
+    pub fn channel_unmap(&self, context: u32, mapping: u32) -> Result<(), Errno> {
+        self.ioctl::<CHANNEL_UNMAP, _>(&mut abi::ChannelUnmap { context, mapping })
+    }
+
+    /// Queues a job incrementing `syncpt`, one of ours, by `increments`.
+    /// Returns the value it ends at.
+    pub fn channel_submit(
+        &self,
+        context: u32,
+        syncpt: u32,
+        increments: u32,
+        bufs: &[abi::SubmitBuf],
+        cmds: &[abi::SubmitCmd],
+        words: &[u32],
+    ) -> Result<u32, Errno> {
+        let mut args = abi::ChannelSubmit {
+            context,
+            num_bufs: bufs.len() as u32,
+            num_cmds: cmds.len() as u32,
+            gather_data_words: words.len() as u32,
+            bufs_ptr: bufs.as_ptr() as u64,
+            cmds_ptr: cmds.as_ptr() as u64,
+            gather_data_ptr: words.as_ptr() as u64,
+            syncpt: abi::SubmitSyncpt {
+                id: syncpt,
+                increments,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        self.ioctl::<CHANNEL_SUBMIT, _>(&mut args)?;
+        Ok(args.syncpt.value)
+    }
+
+    /// A client managed syncpoint, which only the CPU increments, freed with
+    /// [`Self::syncpoint_free`] or the process.
+    pub fn syncpoint_allocate(&self) -> Result<u32, Errno> {
+        let mut args = abi::SyncpointAllocate::default();
+        self.ioctl::<SYNCPOINT_ALLOCATE, _>(&mut args)?;
+        Ok(args.id)
+    }
+
+    pub fn syncpoint_free(&self, id: u32) -> Result<(), Errno> {
+        self.ioctl::<SYNCPOINT_FREE, _>(&mut abi::SyncpointAllocate { id, padding: 0 })
+    }
+}
+
+/// A GEM object, closed on drop. Mappings of it keep the memory alive.
+pub struct Gem {
+    tegra: &'static Tegra,
+    handle: NonZeroU32,
+    size: usize,
+}
+
+impl Gem {
+    pub fn handle(&self) -> u32 {
+        self.handle.get()
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The offset to mmap() it at on the DRM file.
+    pub fn mmap_offset(&self) -> Result<u64, Errno> {
+        let mut args = abi::GemMmap {
+            handle: self.handle(),
+            ..Default::default()
+        };
+        self.tegra.ioctl::<GEM_MMAP, _>(&mut args)?;
+        Ok(args.offset)
+    }
+
+    pub fn tegra(&self) -> &'static Tegra {
+        self.tegra
+    }
+}
+
+impl Drop for Gem {
+    fn drop(&mut self) {
+        if let Err(e) = self.tegra.close_buffer(buffer::Handle::from(self.handle)) {
+            log::warn!("closing GEM {}: {e}", self.handle);
+        }
+    }
+}
+
+/// Struct sizes the ioctl numbers encode, from the C header.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opcodes() {
+        assert_eq!(GEM_CREATE, 0xc0106440);
+        assert_eq!(CHANNEL_OPEN, 0xc0186450);
+        assert_eq!(CHANNEL_SUBMIT, 0xc0406454);
+        assert_eq!(SYNCPOINT_ALLOCATE, 0xc0086460);
+    }
+}

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! What libnvrm and libnvrm_graphics call instead of libc's open(), close(),
-//! ioctl(), mmap(), read(), write() and access(). Emulated device files are
-//! memfds, so their fds are real and unique; everything else goes to libc.
+//! ioctl(), mmap(), munmap(), read(), write() and access(). Emulated device
+//! files are memfds, so their fds are real and unique; everything else goes
+//! to libc.
 
 use std::{
     collections::BTreeMap,
     ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void},
     os::fd::{AsRawFd, OwnedFd, RawFd},
     slice,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 use rustix::{
@@ -18,8 +19,9 @@ use rustix::{
 
 use crate::{
     device::Device,
-    nvhost::{Channel, Ctrl},
-    nvmap::Nvmap,
+    init,
+    nvhost::{Channel, Ctrl, Engine, SyncptMax},
+    nvmap::{self, Nvmap},
 };
 
 /// The device nodes the blobs know of that we care about.
@@ -27,7 +29,9 @@ use crate::{
 enum Node {
     Nvmap,
     NvhostCtrl,
-    NvhostChannel(&'static str),
+    NvhostChannel(Engine),
+    /// /sys/bus/nvhost/devices/host1x/syncpt/<id>/max
+    SyncptMax(u32),
     /// Must not reach the kernel: other nvhost devices, the nvmap variant and
     /// ION, which libnvrm would use instead.
     Hidden,
@@ -38,20 +42,26 @@ impl Node {
         Some(match path.to_bytes() {
             b"/dev/nvmap" => Self::Nvmap,
             b"/dev/nvhost-ctrl" => Self::NvhostCtrl,
-            b"/dev/nvhost-gr2d" => Self::NvhostChannel("nvhost-gr2d"),
-            b"/dev/nvhost-gr3d" => Self::NvhostChannel("nvhost-gr3d"),
+            b"/dev/nvhost-gr2d" => Self::NvhostChannel(Engine::Gr2d),
+            b"/dev/nvhost-gr3d" => Self::NvhostChannel(Engine::Gr3d),
             b"/dev/knvmap" | b"/dev/ion" => Self::Hidden,
             p if p.starts_with(b"/dev/nvhost-") => Self::Hidden,
-            _ => return None,
+            p => {
+                let id = p
+                    .strip_prefix(b"/sys/bus/nvhost/devices/host1x/syncpt/")?
+                    .strip_suffix(b"/max")?;
+                Self::SyncptMax(std::str::from_utf8(id).ok()?.parse().ok()?)
+            }
         })
     }
 
-    fn open(self) -> Option<Arc<dyn Device>> {
-        Some(match self {
-            Self::Nvmap => Arc::new(Nvmap),
-            Self::NvhostCtrl => Arc::new(Ctrl),
-            Self::NvhostChannel(name) => Arc::new(Channel::new(name)),
-            Self::Hidden => return None,
+    fn open(self) -> Result<Arc<dyn Device>, Errno> {
+        Ok(match self {
+            Self::Nvmap => Arc::new(Nvmap::default()),
+            Self::NvhostCtrl => Arc::new(Ctrl::open()?),
+            Self::NvhostChannel(engine) => Arc::new(Channel::open(engine)?),
+            Self::SyncptMax(id) => Arc::new(SyncptMax::open(id)?),
+            Self::Hidden => return Err(Errno::NOENT),
         })
     }
 }
@@ -66,7 +76,8 @@ struct File {
 // under its number, hook that code too if the blobs ever do it
 static FILES: Mutex<BTreeMap<RawFd, File>> = Mutex::new(BTreeMap::new());
 
-fn device(fd: c_int) -> Option<Arc<dyn Device>> {
+/// The emulated file of an fd, if it's one.
+pub fn device(fd: c_int) -> Option<Arc<dyn Device>> {
     FILES.lock().unwrap().get(&fd).map(|f| f.device.clone())
 }
 
@@ -82,10 +93,9 @@ fn path<'a>(path: *const c_char) -> Option<&'a CStr> {
 }
 
 fn open_device(path: &CStr, flags: c_int, node: Node) -> Result<c_int, Errno> {
-    let Some(device) = node.open() else {
-        log::info!("open({path:?}, 0x{flags:x}) -> ENOENT");
-        return Err(Errno::NOENT);
-    };
+    let device = node
+        .open()
+        .inspect_err(|e| log::info!("open({path:?}, 0x{flags:x}): {e}"))?;
     let memfd_flags = if flags & libc::O_CLOEXEC != 0 {
         MemfdFlags::CLOEXEC
     } else {
@@ -93,8 +103,20 @@ fn open_device(path: &CStr, flags: c_int, node: Node) -> Result<c_int, Errno> {
     };
     let fd = memfd_create(format!("nvhook:{}", device.name()), memfd_flags)?;
     let raw = fd.as_raw_fd();
-    log::debug!("open({path:?}, 0x{flags:x}) -> {raw}");
+    // syncpoint maxima are read all the time
+    let level = if let Node::SyncptMax(_) = node {
+        log::Level::Trace
+    } else {
+        log::Level::Debug
+    };
+    log::log!(level, "open({path:?}, 0x{flags:x}) -> {raw}");
     FILES.lock().unwrap().insert(raw, File { _fd: fd, device });
+    // the blobs' constructors open these
+    match node {
+        Node::Nvmap => init::NVRM_OPENED.store(true, Ordering::Release),
+        Node::NvhostCtrl => init::NVRM_GRAPHICS_OPENED.store(true, Ordering::Release),
+        _ => {}
+    }
     Ok(raw)
 }
 
@@ -194,6 +216,13 @@ pub unsafe extern "C" fn mmap(
     }
 }
 
+/// Not an fd call, but nvmap must forget the reservations that are gone.
+pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
+    nvmap::munmapped(addr as usize, len);
+    // SAFETY: the caller's arguments
+    unsafe { libc::munmap(addr, len) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,19 +239,35 @@ mod tests {
             assert!(fd >= 0);
             assert_eq!(access(c"/dev/nvmap".as_ptr(), libc::R_OK), 0);
 
-            // NVMAP_IOC_CREATE, a stub
+            // NVMAP_IOC_CREATE, then GET_ID of the handle
+            let mut create = [4096u32, 0];
+            assert_eq!(ioctl(fd, 0xc0084e00, create.as_mut_ptr()), 0);
+            let mut get_id = [0, create[1]];
+            assert_eq!(ioctl(fd, 0xc0084e0d, get_id.as_mut_ptr()), 0);
+            assert_eq!(get_id[0], create[1]);
             assert_eq!(ioctl(fd, 0xc0084e00, 0usize), -1);
-            assert_eq!(errno(), libc::EOPNOTSUPP);
+            assert_eq!(errno(), libc::EFAULT);
             assert_eq!(ioctl(fd, 0x1234, 0usize), -1);
             assert_eq!(errno(), libc::ENOTTY);
             assert_eq!(write(fd, b"x".as_ptr().cast(), 1), -1);
             assert_eq!(errno(), libc::EOPNOTSUPP);
+            // a reservation for NVMAP_IOC_MMAP, which must be shared
+            let p = mmap(
+                core::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            assert_eq!(munmap(p, 4096), 0);
             assert_eq!(
                 mmap(
                     core::ptr::null_mut(),
                     4096,
                     libc::PROT_READ,
-                    libc::MAP_SHARED,
+                    libc::MAP_PRIVATE,
                     fd,
                     0
                 ),

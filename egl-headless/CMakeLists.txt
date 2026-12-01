@@ -86,7 +86,7 @@ set_target_properties(tegra_gbm PROPERTIES
 # libEGL.so.1 proxy in front of the NVIDIA one, adding EGL_EXT_platform_base
 # and the GBM platform. Deployed to its own directory, first in
 # LD_LIBRARY_PATH; it loads the NVIDIA libEGL from ../lib.
-add_library(egl_proxy SHARED egl-proxy/egl.c nvhook/nvhook.c)
+add_library(egl_proxy SHARED egl-proxy/egl.c)
 target_include_directories(egl_proxy PRIVATE "${KHRONOS_INCLUDE_DIR}")
 target_compile_options(egl_proxy PRIVATE -Wall -Wextra -fvisibility=hidden)
 set_target_properties(egl_proxy PROPERTIES
@@ -168,8 +168,11 @@ else()
     target_link_options(nvwsi PRIVATE "-Wl,-rpath-link,${CMAKE_BINARY_DIR}/sysroot")
 endif()
 
-# Hooks open() of libnvrm and libnvrm_graphics, see nvhook/nvhook.c
-add_library(nvhook SHARED nvhook/nvhook.c)
-target_compile_options(nvhook PRIVATE -Wall -Wextra -fvisibility=hidden)
-set_target_properties(nvhook PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/nvhook" SKIP_BUILD_RPATH ON)
+# libnvhook.so emulates /dev/nvmap and /dev/nvhost-* for the blobs on Tegra
+# DRM: crates/nvhook, built with cargo (just egl-deploy does), linked into the
+# EGL proxy, which reinstalls its hooks after loading the NVIDIA libEGL.
+set(NVHOOK_LIBRARY "" CACHE FILEPATH "libnvhook.so built from crates/nvhook")
+if(NOT EXISTS "${NVHOOK_LIBRARY}")
+    message(FATAL_ERROR "libnvhook.so not found, build crates/nvhook and set NVHOOK_LIBRARY")
+endif()
+target_link_libraries(egl_proxy PRIVATE "${NVHOOK_LIBRARY}")
