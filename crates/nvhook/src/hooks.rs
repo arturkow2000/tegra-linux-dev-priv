@@ -111,29 +111,58 @@ fn open_device(path: &CStr, flags: c_int, node: Node) -> Result<c_int, Errno> {
     };
     log::log!(level, "open({path:?}, 0x{flags:x}) -> {raw}");
     FILES.lock().unwrap().insert(raw, File { _fd: fd, device });
-    // the blobs' constructors open these
-    match node {
-        Node::Nvmap => init::NVRM_OPENED.store(true, Ordering::Release),
-        Node::NvhostCtrl => init::NVRM_GRAPHICS_OPENED.store(true, Ordering::Release),
-        _ => {}
-    }
     Ok(raw)
 }
 
+/// open() and open64(), which differ in what they call for other files.
+fn open_with(
+    path_ptr: *const c_char,
+    flags: c_int,
+    mode: c_uint,
+    libc_open: unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int,
+) -> c_int {
+    if let Some(p) = path(path_ptr)
+        && let Some(node) = Node::lookup(p)
+    {
+        let fd = open_device(p, flags, node).unwrap_or_else(|e| fail(e, -1));
+        // the blobs' constructors open these
+        match node {
+            Node::Nvmap if fd >= 0 => init::NVRM_OPENED.store(true, Ordering::Release),
+            Node::NvhostCtrl if fd >= 0 => {
+                init::NVRM_GRAPHICS_OPENED.store(true, Ordering::Release)
+            }
+            _ => {}
+        }
+        return fd;
+    }
+    // SAFETY: the caller's arguments
+    unsafe { libc_open(path_ptr, flags, mode) }
+}
+
+/// The mode argument, which open() takes with these flags only.
+fn has_mode(flags: c_int) -> bool {
+    flags & libc::O_CREAT != 0 || flags & libc::O_TMPFILE == libc::O_TMPFILE
+}
+
 pub unsafe extern "C" fn open(path_ptr: *const c_char, flags: c_int, mut args: ...) -> c_int {
-    let mode: c_uint = if flags & libc::O_CREAT != 0 || flags & libc::O_TMPFILE == libc::O_TMPFILE {
-        // SAFETY: open() takes the mode with these flags
+    // SAFETY: passed with these flags
+    let mode = if has_mode(flags) {
         unsafe { args.next_arg() }
     } else {
         0
     };
-    if let Some(p) = path(path_ptr)
-        && let Some(node) = Node::lookup(p)
-    {
-        return open_device(p, flags, node).unwrap_or_else(|e| fail(e, -1));
-    }
-    // SAFETY: the caller's arguments
-    unsafe { libc::open(path_ptr, flags, mode) }
+    open_with(path_ptr, flags, mode, libc::open)
+}
+
+/// libnvos opens files with it.
+pub unsafe extern "C" fn open64(path_ptr: *const c_char, flags: c_int, mut args: ...) -> c_int {
+    // SAFETY: passed with these flags
+    let mode = if has_mode(flags) {
+        unsafe { args.next_arg() }
+    } else {
+        0
+    };
+    open_with(path_ptr, flags, mode, libc::open64)
 }
 
 pub unsafe extern "C" fn access(path_ptr: *const c_char, mode: c_int) -> c_int {
@@ -221,6 +250,28 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
     nvmap::munmapped(addr as usize, len);
     // SAFETY: the caller's arguments
     unsafe { libc::munmap(addr, len) }
+}
+
+/// For our own libraries, which use the emulated nvmap like the blobs, but
+/// aren't hooked: libnvwsi exports and imports window buffers with it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvhook_open(path_ptr: *const c_char, flags: c_int) -> c_int {
+    match path(path_ptr).and_then(|p| Some((p, Node::lookup(p)?))) {
+        Some((p, node)) => open_device(p, flags, node).unwrap_or_else(|e| fail(e, -1)),
+        None => fail(Errno::NOENT, -1),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvhook_ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int {
+    // SAFETY: the caller's arguments
+    unsafe { ioctl(fd, request, arg) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nvhook_close(fd: c_int) -> c_int {
+    // SAFETY: the caller's fd
+    unsafe { close(fd) }
 }
 
 #[cfg(test)]

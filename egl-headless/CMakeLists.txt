@@ -176,3 +176,5 @@ if(NOT EXISTS "${NVHOOK_LIBRARY}")
     message(FATAL_ERROR "libnvhook.so not found, build crates/nvhook and set NVHOOK_LIBRARY")
 endif()
 target_link_libraries(egl_proxy PRIVATE "${NVHOOK_LIBRARY}")
+# libnvwsi and its GBM backend use the emulated nvmap too
+target_link_libraries(nvwsi PRIVATE "${NVHOOK_LIBRARY}")

@@ -395,7 +395,7 @@ static int nvwsi_nvmap(void)
 	static int nvmap = -1;
 
 	if (nvmap < 0)
-		nvmap = open("/dev/nvmap", O_RDWR | O_CLOEXEC);
+		nvmap = nvhook_open("/dev/nvmap", O_RDWR | O_CLOEXEC);
 	return nvmap;
 }
 
@@ -408,12 +408,12 @@ int nvwsi_share_buffer(NvRmMemHandle mem)
 	pthread_mutex_lock(&nvwsi_lock);
 	nvmap = nvwsi_nvmap();
 	/* libnvrm's NvRmMemGetId() made the handle global */
-	if (nvmap >= 0 && !ioctl(nvmap, NVMAP_IOC_FROM_ID, &ref)) {
+	if (nvmap >= 0 && !nvhook_ioctl(nvmap, NVMAP_IOC_FROM_ID, &ref)) {
 		share = (struct nvmap_create_handle){ .handle = ref.handle };
-		if (!ioctl(nvmap, NVMAP_IOC_SHARE, &share))
+		if (!nvhook_ioctl(nvmap, NVMAP_IOC_SHARE, &share))
 			fd = share.fd;
 		/* the dma-buf holds the memory */
-		ioctl(nvmap, NVMAP_IOC_FREE, ref.handle);
+		nvhook_ioctl(nvmap, NVMAP_IOC_FREE, (void *)(uintptr_t)ref.handle);
 	}
 	pthread_mutex_unlock(&nvwsi_lock);
 	return fd;
@@ -432,7 +432,7 @@ static NvError pixmap_import(int fd, NvRmMemHandle *mem)
 
 	pthread_mutex_lock(&nvwsi_lock);
 	nvmap = nvwsi_nvmap();
-	if (nvmap < 0 || ioctl(nvmap, NVMAP_IOC_FROM_FD, &imp)) {
+	if (nvmap < 0 || nvhook_ioctl(nvmap, NVMAP_IOC_FROM_FD, &imp)) {
 		fprintf(stderr, "nvwsi: importing dma-buf %d failed: %s\n", fd,
 			strerror(errno));
 		pthread_mutex_unlock(&nvwsi_lock);
@@ -442,7 +442,7 @@ static NvError pixmap_import(int fd, NvRmMemHandle *mem)
 	if (NvRmMemHandleFromId(imp.handle, mem))
 		err = NV_NOT_SUPPORTED;
 	/* libnvrm's client holds it now */
-	ioctl(nvmap, NVMAP_IOC_FREE, imp.handle);
+	nvhook_ioctl(nvmap, NVMAP_IOC_FREE, (void *)(uintptr_t)imp.handle);
 	pthread_mutex_unlock(&nvwsi_lock);
 	return err;
 }

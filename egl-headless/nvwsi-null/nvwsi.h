@@ -69,6 +69,14 @@ void NvRmMemUnmap(NvRmMemHandle mem, void *ptr, uint32_t size);
 NvError NvRmFenceWait(NvRmDeviceHandle rm, const NvRmFence *fence,
 		      uint32_t timeout);
 
+/*
+ * libnvhook's emulated nvmap, the blobs' (see crates/nvhook), which has the
+ * kernel module's NVMAP_IOC_SHARE and FROM_FD for dma-bufs
+ */
+int nvhook_open(const char *path, int flags);
+int nvhook_ioctl(int fd, unsigned long request, void *arg);
+int nvhook_close(int fd);
+
 /* DRM/GBM fourccs */
 #define FOURCC(a, b, c, d) \
 	((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)

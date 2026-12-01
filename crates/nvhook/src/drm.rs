@@ -344,6 +344,11 @@ impl Tegra {
         Ok(args.syncpt.value)
     }
 
+    /// The GEM handle of a dma-buf: an existing one if it's one of ours.
+    pub fn prime_import(&self, fd: BorrowedFd<'_>) -> Result<u32, Errno> {
+        Ok(self.prime_fd_to_buffer(fd).map_err(errno)?.into())
+    }
+
     /// A client managed syncpoint, which only the CPU increments, freed with
     /// [`Self::syncpoint_free`] or the process.
     pub fn syncpoint_allocate(&self) -> Result<u32, Errno> {
@@ -365,6 +370,24 @@ pub struct Gem {
 }
 
 impl Gem {
+    /// Takes over a GEM handle, which nothing else must close.
+    pub fn from_handle(tegra: &'static Tegra, handle: u32, size: usize) -> Result<Self, Errno> {
+        let handle = NonZeroU32::new(handle).ok_or(Errno::INVAL)?;
+        Ok(Self {
+            tegra,
+            handle,
+            size,
+        })
+    }
+
+    /// A dma-buf of it.
+    pub fn export(&self) -> Result<OwnedFd, Errno> {
+        let flags = (OFlags::CLOEXEC | OFlags::RDWR).bits();
+        self.tegra
+            .buffer_to_prime_fd(buffer::Handle::from(self.handle), flags)
+            .map_err(errno)
+    }
+
     pub fn handle(&self) -> u32 {
         self.handle.get()
     }

@@ -81,6 +81,7 @@ fn hook_for(library: &Library, name: &[u8]) -> Option<usize> {
         (Library::Nvos, b"dlopen") => hooked_dlopen as _,
         // NvOsFopen(), which libnvrm_graphics reads syncpoint maxima with
         (Library::Nvos, b"open") => hooks::open as _,
+        (Library::Nvos, b"open64") => hooks::open64 as _,
         (Library::Nvos, b"read") => hooks::read as _,
         (Library::Nvos, b"close") => hooks::close as _,
         (Library::Nvos, _) => return None,
@@ -142,6 +143,12 @@ unsafe fn patch_relocs(
         let name = unsafe { CStr::from_ptr(strs.add(sym.st_name as usize)) }.to_bytes();
         let slot = (base + r.r_offset as usize) as *mut usize;
         if let Some(hook) = hook_for(library, name) {
+            if unsafe { *slot } != hook {
+                log::trace!(
+                    "hooking {} at {slot:p}",
+                    core::str::from_utf8(name).unwrap_or("?")
+                );
+            }
             unsafe { patch_slot(slot, hook, relro) };
         }
     }

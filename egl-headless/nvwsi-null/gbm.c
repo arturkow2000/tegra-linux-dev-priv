@@ -90,7 +90,7 @@ static void nvgbm_device_destroy(struct gbm_device *gbm)
 	struct nvgbm_device *dev = to_device(gbm);
 
 	TRACE("(%p)", (void *)gbm);
-	close(dev->nvmap);
+	nvhook_close(dev->nvmap);
 	free(dev);
 }
 
@@ -163,11 +163,11 @@ static struct gbm_bo *nvgbm_bo_create(struct gbm_device *gbm, uint32_t width,
 	bo->base.v0.stride = (width * cpp + 63) & ~63u;
 
 	create.size = bo->base.v0.stride * height;
-	if (ioctl(dev->nvmap, NVMAP_IOC_CREATE, &create))
+	if (nvhook_ioctl(dev->nvmap, NVMAP_IOC_CREATE, &create))
 		goto fail;
 	bo->nvmap_handle = create.handle;
 	alloc.handle = create.handle;
-	if (ioctl(dev->nvmap, NVMAP_IOC_ALLOC, &alloc) || nvgbm_bo_gem(dev, bo))
+	if (nvhook_ioctl(dev->nvmap, NVMAP_IOC_ALLOC, &alloc) || nvgbm_bo_gem(dev, bo))
 		goto fail;
 	return &bo->base;
 
@@ -214,7 +214,7 @@ static int nvgbm_bo_get_fd(struct gbm_bo *gbm_bo)
 	struct nvgbm_bo *bo = to_bo(gbm_bo);
 	struct nvmap_create_handle share = { .handle = bo->nvmap_handle };
 
-	if (ioctl(dev->nvmap, NVMAP_IOC_SHARE, &share))
+	if (nvhook_ioctl(dev->nvmap, NVMAP_IOC_SHARE, &share))
 		return -1;
 	return share.fd;
 }
@@ -383,7 +383,7 @@ static struct gbm_device *nvgbm_create_device(int fd, uint32_t version)
 	if (!dev)
 		return NULL;
 
-	dev->nvmap = open("/dev/nvmap", O_RDWR | O_CLOEXEC);
+	dev->nvmap = nvhook_open("/dev/nvmap", O_RDWR | O_CLOEXEC);
 	if (dev->nvmap < 0) {
 		free(dev);
 		return NULL;
@@ -463,7 +463,7 @@ static void nvgbm_bo_free(struct nvgbm_device *dev, struct nvgbm_bo *bo)
 	if (close_args.handle)
 		ioctl(dev->base.v0.fd, DRM_IOCTL_GEM_CLOSE, &close_args);
 	if (bo->nvmap_handle)
-		ioctl(dev->nvmap, NVMAP_IOC_FREE, bo->nvmap_handle);
+		nvhook_ioctl(dev->nvmap, NVMAP_IOC_FREE, (void *)(uintptr_t)bo->nvmap_handle);
 	free(bo);
 }
 
@@ -474,7 +474,7 @@ static int nvgbm_bo_gem(struct nvgbm_device *dev, struct nvgbm_bo *bo)
 	struct drm_prime_handle prime = { 0 };
 	int err;
 
-	if (ioctl(dev->nvmap, NVMAP_IOC_SHARE, &share))
+	if (nvhook_ioctl(dev->nvmap, NVMAP_IOC_SHARE, &share))
 		return -1;
 	prime.fd = share.fd;
 	err = ioctl(dev->base.v0.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime);
@@ -505,7 +505,7 @@ static struct nvgbm_bo *nvgbm_bo_export(struct nvgbm_device *dev,
 	bo->base.v0.format = nvwsi_drm_format(buf->surf.color_format);
 
 	/* libnvrm's NvRmMemGetId() made the handle global */
-	if (!bo->base.v0.format || ioctl(dev->nvmap, NVMAP_IOC_FROM_ID, &ref))
+	if (!bo->base.v0.format || nvhook_ioctl(dev->nvmap, NVMAP_IOC_FROM_ID, &ref))
 		goto fail;
 	bo->nvmap_handle = ref.handle;
 	if (nvgbm_bo_gem(dev, bo))

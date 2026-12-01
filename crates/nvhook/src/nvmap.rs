@@ -9,10 +9,14 @@
 //!
 //! mmap() of /dev/nvmap only reserves address space; NVMAP_IOC_MMAP maps a
 //! handle's GEM object over the reservation.
+//!
+//! Like the kernel module, it also has NVMAP_IOC_SHARE and FROM_FD, dma-buf
+//! export and import, for our libnvwsi.
 
 use std::{
     collections::BTreeMap,
     ffi::c_int,
+    os::fd::{BorrowedFd, IntoRawFd, RawFd},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU32, Ordering},
@@ -127,6 +131,10 @@ const PIN_MULT: Opcode = opcode::read_write::<abi::PinHandle>(MAGIC, 10);
 const UNPIN_MULT: Opcode = opcode::write::<abi::PinHandle>(MAGIC, 11);
 const CACHE: Opcode = opcode::write::<abi::CacheOp>(MAGIC, 12);
 const GET_ID: Opcode = opcode::read_write::<abi::CreateHandle>(MAGIC, 13);
+/// not in R16: a dma-buf of a handle, out in value
+const SHARE: Opcode = opcode::read_write::<abi::CreateHandle>(MAGIC, 14);
+/// not in R16: a handle of a dma-buf, in value
+const FROM_FD: Opcode = opcode::read_write::<abi::CreateHandle>(MAGIC, 15);
 
 /// Heaps a handle can be reported to come from, in order of preference.
 const HEAPS: [u32; 3] = [
@@ -293,20 +301,61 @@ impl Nvmap {
         self.refs.lock().unwrap().entry(h.id).or_insert((h, 0)).1 += 1;
     }
 
-    fn create(&self, op: &mut abi::CreateHandle) -> Result<c_int, Errno> {
+    /// A new handle, with its memory if any, referenced by this client.
+    fn new_handle(&self, size: u32, memory: Option<Memory>) -> u32 {
         static NEXT_ID: AtomicU32 = AtomicU32::new(1);
-        if op.value == 0 {
-            return Err(Errno::INVAL);
-        }
         let h = Arc::new(Handle {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            size: op.value,
-            memory: OnceLock::new(),
+            size,
+            memory: memory.map(OnceLock::from).unwrap_or_default(),
             pin_addr: OnceLock::new(),
         });
         HANDLES.lock().unwrap().insert(h.id, Arc::downgrade(&h));
-        op.handle = h.id;
+        let id = h.id;
         self.add_ref(h);
+        id
+    }
+
+    fn create(&self, op: &mut abi::CreateHandle) -> Result<c_int, Errno> {
+        if op.value == 0 {
+            return Err(Errno::INVAL);
+        }
+        op.handle = self.new_handle(op.value, None);
+        Ok(0)
+    }
+
+    fn share(&self, op: &mut abi::CreateHandle) -> Result<c_int, Errno> {
+        let h = self.get(op.handle).ok_or(Errno::PERM)?;
+        let fd = h.memory().ok_or(Errno::INVAL)?.gem.export()?;
+        op.value = fd.into_raw_fd() as u32;
+        Ok(0)
+    }
+
+    /// Our own dma-bufs give the handle they were exported from.
+    fn import_fd(&self, op: &mut abi::CreateHandle) -> Result<c_int, Errno> {
+        // SAFETY: the caller's fd, for the duration of the call
+        let fd = unsafe { BorrowedFd::borrow_raw(op.value as RawFd) };
+        let tegra = Tegra::get()?;
+        let gem = tegra.prime_import(fd)?;
+        let existing = HANDLES
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(Weak::upgrade)
+            .find(|h| h.memory().is_some_and(|m| m.gem.handle() == gem));
+        if let Some(h) = existing {
+            op.handle = h.id;
+            self.add_ref(h);
+            return Ok(0);
+        }
+        let size = rustix::fs::seek(fd, rustix::fs::SeekFrom::End(0))? as usize;
+        let memory = Memory {
+            gem: Gem::from_handle(tegra, gem, size)?,
+            heap: abi::HEAP_IOVMM,
+            align: page_size() as u32,
+            cpu: OnceLock::new(),
+        };
+        op.handle = self.new_handle(u32::try_from(size).map_err(|_| Errno::INVAL)?, Some(memory));
         Ok(0)
     }
 
@@ -507,6 +556,8 @@ impl Device for Nvmap {
             UNPIN_MULT => self.pin(false, arg(a)?),
             CACHE => self.cache(arg(a)?),
             GET_ID => self.get_id(arg(a)?),
+            SHARE => self.share(arg(a)?),
+            FROM_FD => self.import_fd(arg(a)?),
             _ => unknown_ioctl(name, request),
         }
     }
