@@ -716,9 +716,15 @@ impl Device for Channel {
             CHANNEL_READ_3D_REG => stub(name, "READ_3D_REG"),
             CHANNEL_GET_CLK_RATE => stub(name, "GET_CLK_RATE"),
             CHANNEL_SET_CLK_RATE => stub(name, "SET_CLK_RATE"),
-            CHANNEL_SET_TIMEOUT => stub(name, "SET_TIMEOUT"),
-            CHANNEL_GET_TIMEDOUT => stub(name, "GET_TIMEDOUT"),
-            CHANNEL_SET_PRIORITY => stub(name, "SET_PRIORITY"),
+            // Tegra DRM jobs have their own timeout and no priorities
+            // shortcut: accepted and ignored, map them if the channel UAPI
+            // ever gets them
+            CHANNEL_SET_TIMEOUT | CHANNEL_SET_PRIORITY => Ok(0),
+            // shortcut: never, timed out jobs are only in the kernel log
+            CHANNEL_GET_TIMEDOUT => {
+                arg::<abi::GetParam>(a)?.value = 0;
+                Ok(0)
+            }
             _ => unknown_ioctl(name, request),
         }
     }
