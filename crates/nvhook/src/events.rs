@@ -174,6 +174,9 @@ events! {
     /// Getting the fences of a job's shared buffers failed, it doesn't wait
     /// for them.
     sync_in_error(class: u32, error: s32);
+    /// A job's shared buffers have more fences than it may wait for, the CPU
+    /// waits for them.
+    sync_cpu_wait(class: u32, fences: u32);
     /// Fencing a job's shared buffers failed, their users don't wait for it.
     sync_out_error(class: u32, error: s32);
 }

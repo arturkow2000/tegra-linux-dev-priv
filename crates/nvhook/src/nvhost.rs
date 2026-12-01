@@ -234,6 +234,9 @@ impl Device for SyncptMax {
     }
 }
 
+/// The most fences a job waits for itself, beyond that the CPU does.
+const MAX_JOB_FENCES: u32 = 16;
+
 /// /dev/nvhost-ctrl. Syncpoints are global, any can be read and waited for.
 pub struct Ctrl {
     tegra: &'static Tegra,
@@ -617,6 +620,14 @@ impl Channel {
         let Some(fence) = fence else {
             return Ok(None);
         };
+        // each fence is a wait in the job, which must fit host1x's push
+        // buffer, see crate::sync
+        let n = sync::num_fences(fence.as_fd())?;
+        if n > MAX_JOB_FENCES {
+            events::sync_cpu_wait(self.engine.class(), n);
+            sync::wait(fence.as_fd())?;
+            return Ok(None);
+        }
         self.sync_in.import_sync_file(fence.as_fd())?;
         Ok(Some(&self.sync_in))
     }
@@ -628,6 +639,8 @@ impl Channel {
             return Ok(());
         }
         let fence = self.sync_out.export_sync_file()?;
+        // so that it's dropped from the buffers once done, see crate::sync
+        sync::enable_signaling(fence.as_fd())?;
         for h in shared {
             if let Some(dmabuf) = h.memory().and_then(|m| m.dmabuf()) {
                 sync::import(dmabuf, fence.as_fd(), sync::DMA_BUF_SYNC_WRITE)?;

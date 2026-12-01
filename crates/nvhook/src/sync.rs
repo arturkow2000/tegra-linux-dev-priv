@@ -3,11 +3,18 @@
 //! (include/uapi/linux/dma-buf.h, sync_file.h). Tegra DRM jobs don't fence
 //! the buffers they use, so scanout and other drivers wouldn't wait for
 //! them; nvhook does it for the buffers it shares, see nvhost's flush.
+//!
+//! host1x fences each have a context of their own and are only marked
+//! signalled once signalling is enabled, by a wait. A dma-buf's fences are
+//! only replaced by later ones of the same context or once signalled, so
+//! without [`enable_signaling`] they pile up, and a job waiting for them all
+//! may not fit host1x's push buffer, which hangs the channel for good.
 
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use bytemuck::{Pod, Zeroable};
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     io::Errno,
     ioctl::{self, Opcode, Setter, Updater, opcode},
 };
@@ -35,6 +42,18 @@ struct SyncMergeData {
 const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: Opcode = opcode::read_write::<DmaBufSyncFile>(b'b', 2);
 const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: Opcode = opcode::write::<DmaBufSyncFile>(b'b', 3);
 const SYNC_IOC_MERGE: Opcode = opcode::read_write::<SyncMergeData>(b'>', 3);
+const SYNC_IOC_FILE_INFO: Opcode = opcode::read_write::<SyncFileInfo>(b'>', 4);
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SyncFileInfo {
+    name: [u8; 32],
+    status: i32,
+    flags: u32,
+    num_fences: u32,
+    pad: u32,
+    sync_fence_info: u64,
+}
 
 /// Takes over an fd the kernel just returned.
 fn owned(fd: i32) -> Result<OwnedFd, Errno> {
@@ -88,6 +107,38 @@ pub fn merge(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> Result<OwnedFd, Errno> {
     owned(args.fence)
 }
 
+/// How many fences the sync_file is made of.
+pub fn num_fences(fence: BorrowedFd<'_>) -> Result<u32, Errno> {
+    // without an array to fill in, only the count
+    let mut args = SyncFileInfo::zeroed();
+    // SAFETY: the ioctl takes and fills in this struct
+    unsafe { ioctl::ioctl(fence, Updater::<SYNC_IOC_FILE_INFO, _>::new(&mut args)) }?;
+    Ok(args.num_fences)
+}
+
+/// Makes the fence get marked signalled once it is, see the module.
+pub fn enable_signaling(fence: BorrowedFd<'_>) -> Result<(), Errno> {
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    poll(
+        &mut [PollFd::from_borrowed_fd(fence, PollFlags::IN)],
+        Some(&timeout),
+    )?;
+    Ok(())
+}
+
+/// Waits for the fence on the CPU.
+pub fn wait(fence: BorrowedFd<'_>) -> Result<(), Errno> {
+    loop {
+        match poll(&mut [PollFd::from_borrowed_fd(fence, PollFlags::IN)], None) {
+            Err(Errno::INTR) => continue,
+            r => return r.map(|_| ()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +149,6 @@ mod tests {
         assert_eq!(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 0xc0086202);
         assert_eq!(DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 0x40086203);
         assert_eq!(SYNC_IOC_MERGE, 0xc0303e03);
+        assert_eq!(SYNC_IOC_FILE_INFO, 0xc0383e04);
     }
 }
