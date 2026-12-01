@@ -1,3 +1,4 @@
 .vscode-ctags
 .cache/
 scripts/maia_ed25519
+target/

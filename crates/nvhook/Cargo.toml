@@ -1,0 +1,16 @@
+[package]
+name = "nvhook"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ctor.workspace = true
+libc.workspace = true
+goblin.workspace = true
+errno.workspace = true
+log.workspace = true
+rustix.workspace = true

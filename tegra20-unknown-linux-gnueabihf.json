@@ -1,0 +1,35 @@
+{
+    "abi": "eabihf",
+    "arch": "arm",
+    "crt-static-respected": true,
+    "data-layout": "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64",
+    "default-uwtable": true,
+    "dynamic-linking": true,
+    "env": "gnu",
+    "features": "+v7,+vfp3d16,+thumb2,-neon,-d32,+thumb-mode",
+    "has-rpath": true,
+    "has-thread-local": true,
+    "link-self-contained": {
+        "components": [
+            "linker"
+        ]
+    },
+    "linker-flavor": "gnu-lld-cc",
+    "llvm-floatabi": "hard",
+    "llvm-mcount-intrinsic": "llvm.arm.gnu.eabi.mcount",
+    "llvm-target": "armv7-unknown-linux-gnueabihf",
+    "max-atomic-width": 64,
+    "os": "linux",
+    "position-independent-executables": true,
+    "relro-level": "full",
+    "supported-split-debuginfo": [
+        "packed",
+        "unpacked",
+        "off"
+    ],
+    "target-family": [
+        "unix"
+    ],
+    "target-mcount": "\u0001__gnu_mcount_nc",
+    "target-pointer-width": 32
+}

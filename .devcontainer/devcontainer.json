@@ -17,6 +17,7 @@
                 "rust-analyzer.server.path": "rust-analyzer",
                 "rust-analyzer.cargo.configPath": null,
                 "rust-analyzer.rustfmt.overrideCommand": null,
+                "rust-analyzer.cargo.target": "armv7-unknown-linux-gnueabihf",
                 "clangd.path": "clangd",
                 "clangd.arguments": [
                     "--query-driver=/nix/store/**/clang",
