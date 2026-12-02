@@ -10,7 +10,7 @@ use std::{
     collections::BTreeMap,
     ffi::c_int,
     os::fd::{AsFd, OwnedFd},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use bytemuck::Pod;
@@ -411,8 +411,9 @@ pub struct Channel {
     /// 2D_1, which they increment from the CPU.
     syncpt: u32,
     syncpt1: Option<u32>,
-    /// What address 0 is relocated to, see [`crate::stream`].
-    scratch: (Gem, u32),
+    /// What address 0 is relocated to, see [`crate::stream`], and its
+    /// mapping. Made at the first use.
+    scratch: OnceLock<(Gem, u32)>,
     /// The fences of the shared buffers a job waits for, and its own, see
     /// [`Self::flush`].
     sync_in: Syncobj,
@@ -437,22 +438,15 @@ impl Channel {
             Engine::Gr3d => None,
         };
         // from here on, drop cleans up
-        let owned = || -> Result<_, Errno> {
-            let gem = tegra.gem_create(rustix::param::page_size())?;
-            let mapping = tegra.channel_map(context, gem.handle())?;
-            Ok((
-                (gem, mapping),
-                tegra.syncobj_create()?,
-                tegra.syncobj_create()?,
-            ))
-        };
-        let channel = |(scratch, sync_in, sync_out)| Self {
+        let owned =
+            || -> Result<_, Errno> { Ok((tegra.syncobj_create()?, tegra.syncobj_create()?)) };
+        let channel = |(sync_in, sync_out)| Self {
             engine,
             tegra,
             context,
             syncpt,
             syncpt1,
-            scratch,
+            scratch: OnceLock::new(),
             sync_in,
             sync_out,
             state: Mutex::default(),
@@ -476,6 +470,26 @@ impl Channel {
             syncpt1.map_or(-1, |id| id as i32),
         );
         Ok(channel)
+    }
+
+    /// The scratch buffer's mapping.
+    ///
+    /// The blobs write address 0 for buffers they don't use, which the
+    /// firewall rejects. Their address registers point here instead, but the
+    /// engine doesn't know a buffer's size: if it writes such a buffer after
+    /// all, e.g. a render target the blobs left at 0, it writes a whole
+    /// surface, which must not overflow into other memory. It's sized for the
+    /// largest one: 2048x2048 at 4 bytes per pixel.
+    // shortcut: unverified, which writes and how large; a firewall that
+    // accepts 0 for unused buffers would need no scratch buffer at all
+    fn scratch(&self) -> Result<u32, Errno> {
+        const SCRATCH_SIZE: usize = 2048 * 2048 * 4;
+        let (_, mapping) = self.scratch.get_or_try_init(|| {
+            let gem = self.tegra.gem_create(SCRATCH_SIZE)?;
+            let mapping = self.tegra.channel_map(self.context, gem.handle())?;
+            Ok::<_, Errno>((gem, mapping))
+        })?;
+        Ok(*mapping)
     }
 
     fn owns_syncpt(&self, id: u32) -> bool {
@@ -554,6 +568,8 @@ impl Channel {
             nvmap::handle(id)
                 .filter(|h| h.memory().is_some())
                 .ok_or(Errno::NOENT)
+                // TEMPORARY: debugging black frames
+                .inspect_err(|e| events::flush_handle(id, 0, -e.raw_os_error()))
         };
         let mut gathers = submit
             .cmdbufs
@@ -561,7 +577,13 @@ impl Channel {
             .map(|c| {
                 let h = handle(c.mem)?;
                 Ok((
-                    h.memory().unwrap().words(c.offset, c.words)?,
+                    h.memory()
+                        .unwrap()
+                        .words(c.offset, c.words)
+                        // TEMPORARY: debugging black frames
+                        .inspect_err(|e| {
+                            events::flush_handle(c.mem, c.offset, -e.raw_os_error())
+                        })?,
                     BTreeMap::new(),
                 ))
             })
@@ -577,7 +599,11 @@ impl Channel {
                         && r.cmdbuf_offset >= c.offset
                         && (r.cmdbuf_offset - c.offset) / 4 < c.words
                 })
-                .ok_or(Errno::INVAL)?;
+                .ok_or(Errno::INVAL)
+                // TEMPORARY: debugging black frames
+                .inspect_err(|_| {
+                    events::flush_handle(r.cmdbuf_mem, r.cmdbuf_offset, -libc::EINVAL)
+                })?;
             let word = ((r.cmdbuf_offset - c.offset) / 4) as usize;
             let shift = submit.shifts.get(i).map_or(0, |s| s.shift);
             gathers[g]
@@ -672,7 +698,7 @@ impl Channel {
             .map(|r| {
                 let mapping = match &r.target {
                     Target::Handle(h) => self.mapping(&mut state.mappings, h)?,
-                    Target::Scratch => self.scratch.1,
+                    Target::Scratch => self.scratch()?,
                 };
                 Ok(drm::abi::SubmitBuf {
                     mapping,

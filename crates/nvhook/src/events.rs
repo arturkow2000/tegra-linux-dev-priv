@@ -168,6 +168,8 @@ events! {
     flush_translate(class: u32);
     /// Tegra DRM rejected a job.
     flush_error(class: u32, error: s32);
+    /// TEMPORARY: a submit's handle, or its command buffer, is unusable.
+    flush_handle(handle: u32, offset: u32, error: s32);
     /// A job queued, ending at fence, implicitly synced with that many
     /// shared buffers.
     flush(class: u32, syncpt: u32, fence: u32, shared: u32);
