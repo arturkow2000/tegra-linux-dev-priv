@@ -239,11 +239,16 @@ impl State<'_> {
     ) -> Result<(), Errno> {
         let word = self.job.words.len() as u32;
         let reloc = match reloc {
-            Some((h, offset, shift)) => Some(Reloc {
-                target: Target::Handle(h.clone()),
-                offset: *offset,
-                shift: *shift,
-                word,
+            Some((h, offset, shift)) => Some({
+                // TEMPORARY: debugging memory corruption
+                let size = h.memory().map_or(0, |m| m.gem().size() as u32);
+                events::reloc(self.class, reg, h.id(), *offset, size);
+                Reloc {
+                    target: Target::Handle(h.clone()),
+                    offset: *offset,
+                    shift: *shift,
+                    word,
+                }
             }),
             None if !is_addr_reg(self.class, reg) => None,
             None if data == 0 => Some(Reloc {

@@ -213,7 +213,8 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
 # tests the dma-buf import, --client "./nvgl ./wl-egl" GL clients (nvgl sets
 # up the blob's environment). It runs in a logind
 # session of its own like kmscube, the main session gets the seat back after.
-# --debug enables labwc's full logging, NVEGL_DEBUG and NVWSI_DEBUG are passed
+# --debug enables labwc's full logging, NVEGL_DEBUG, NVWSI_DEBUG,
+# NVHOOK_SYNC_SUBMIT and NVHOOK_DISABLE (run on nvhost-compat) are passed
 # on if set.
 #
 # Run labwc with the wlroots GLES2 renderer on the L4T blobs, in a session of its own
@@ -226,7 +227,7 @@ labwc host="" debug="false" seconds="0" client="foot": (egl-deploy host)
     let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
     let user = $host | split row "@" | first
     let root = $env.TEGRA_HOST? | default $"root@($host | split row "@" | last)"
-    let dbg_env = [ NVEGL_DEBUG NVWSI_DEBUG ] | where { |v| ($env | get -o $v) != null } | each { |v| $"($v)=($env | get $v) " } | str join
+    let dbg_env = [ NVEGL_DEBUG NVWSI_DEBUG NVHOOK_SYNC_SUBMIT NVHOOK_DISABLE ] | where { |v| ($env | get -o $v) != null } | each { |v| $"($v)=($env | get $v) " } | str join
     let flags = if {{ debug }} { "-d" } else { "" }
     let limit = if {{ seconds }} > 0 { "timeout {{ seconds }} " } else { "" }
     # the client gets the plain environment, without the blob

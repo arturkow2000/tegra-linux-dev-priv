@@ -606,9 +606,14 @@ impl Channel {
                 })?;
             let word = ((r.cmdbuf_offset - c.offset) / 4) as usize;
             let shift = submit.shifts.get(i).map_or(0, |s| s.shift);
-            gathers[g]
-                .1
-                .insert(word, (handle(r.target)?, r.target_offset, shift));
+            let target = handle(r.target)?;
+            // TEMPORARY: neither the firewall nor host1x checks it
+            let size = target.memory().unwrap().gem().size();
+            if r.target_offset as usize >= size {
+                events::reloc_bounds(r.target, r.target_offset, size as u32);
+                return Err(Errno::INVAL);
+            }
+            gathers[g].1.insert(word, (target, r.target_offset, shift));
         }
         Ok(gathers)
     }
@@ -765,6 +770,14 @@ impl Channel {
         }
         events::flush(class, submit.hdr.syncpt_id, args.value, shared.len() as u32);
         set_max(submit.hdr.syncpt_id, args.value);
+        // TEMPORARY: NVHOOK_SYNC_SUBMIT=1 finishes every job before returning,
+        // to tell sync problems from wrong rendering
+        static SYNC_SUBMIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SYNC_SUBMIT.get_or_init(|| std::env::var_os("NVHOOK_SYNC_SUBMIT").is_some()) {
+            let _ = self
+                .tegra
+                .syncpt_wait(submit.hdr.syncpt_id, args.value, 2000);
+        }
 
         // jobs hold the mappings they use
         state.mappings.retain(|_, (h, m)| {

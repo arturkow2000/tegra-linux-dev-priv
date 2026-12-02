@@ -250,6 +250,10 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
 /// aren't hooked: libnvwsi exports and imports window buffers with it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nvhook_open(path_ptr: *const c_char, flags: c_int) -> c_int {
+    if crate::init::DISABLED.load(core::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: the caller's arguments
+        return unsafe { libc::open(path_ptr, flags) };
+    }
     match path(path_ptr).and_then(|p| Some((p, Node::lookup(p)?))) {
         Some((p, node)) => open_device(p, flags, node).unwrap_or_else(|e| fail(e, -1)),
         None => fail(Errno::NOENT, -1),

@@ -170,6 +170,13 @@ events! {
     flush_error(class: u32, error: s32);
     /// TEMPORARY: a submit's handle, or its command buffer, is unusable.
     flush_handle(handle: u32, offset: u32, error: s32);
+    /// TEMPORARY: an address register relocated to a handle, and its size.
+    reloc(class: u32, reg: u32, handle: u32, offset: u32, size: u32);
+    /// TEMPORARY: a relocation past the end of its handle, the submit is
+    /// rejected.
+    reloc_bounds(handle: u32, offset: u32, size: u32);
+    /// TEMPORARY: two live GEM objects with the same handle.
+    gem_alias(gem: u32);
     /// A job queued, ending at fence, implicitly synced with that many
     /// shared buffers.
     flush(class: u32, syncpt: u32, fence: u32, shared: u32);

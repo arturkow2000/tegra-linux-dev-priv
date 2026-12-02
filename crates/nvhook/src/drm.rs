@@ -17,7 +17,7 @@ use std::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
 use drm::{
@@ -264,6 +264,7 @@ impl Tegra {
         };
         self.ioctl::<GEM_CREATE, _>(&mut args)?;
         let handle = NonZeroU32::new(args.handle).ok_or(Errno::IO)?;
+        track(handle.get());
         Ok(Gem {
             tegra: self,
             handle,
@@ -445,6 +446,7 @@ impl Gem {
     /// Takes over a GEM handle, which nothing else must close.
     pub fn from_handle(tegra: &'static Tegra, handle: u32, size: usize) -> Result<Self, Errno> {
         let handle = NonZeroU32::new(handle).ok_or(Errno::INVAL)?;
+        track(handle.get());
         Ok(Self {
             tegra,
             handle,
@@ -483,8 +485,18 @@ impl Gem {
     }
 }
 
+/// TEMPORARY: the live GEM handles, to catch two objects sharing one.
+static LIVE: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn track(handle: u32) {
+    if !LIVE.lock().unwrap().insert(handle) {
+        events::gem_alias(handle);
+    }
+}
+
 impl Drop for Gem {
     fn drop(&mut self) {
+        LIVE.lock().unwrap().remove(&self.handle.get());
         if let Err(e) = self.tegra.close_buffer(buffer::Handle::from(self.handle)) {
             events::gem_close(self.handle.get(), -e.raw_os_error().unwrap_or(libc::EIO));
         }

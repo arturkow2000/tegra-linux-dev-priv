@@ -247,15 +247,27 @@ fn rerun_constructors(name: &str, init: InitArray, opened: &AtomicBool, rerun: &
     }
 }
 
+/// With NVHOOK_DISABLE set, nothing is hooked and [`crate::hooks`]' exported
+/// functions pass through to libc: the blobs use the real devices, e.g. of
+/// the nvhost-compat kernel module.
+pub static DISABLED: AtomicBool = AtomicBool::new(false);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nvhook_install() {
-    install(true);
+    if !DISABLED.load(Ordering::Relaxed) {
+        install(true);
+    }
 }
 
 /// Patches only: the blobs' constructors may still be about to run.
 #[ctor(unsafe)]
 fn init() {
     events::init();
+    // SAFETY: a constant name; constructors run before anything can setenv()
+    if unsafe { !libc::getenv(c"NVHOOK_DISABLE".as_ptr()).is_null() } {
+        DISABLED.store(true, Ordering::Relaxed);
+        return;
+    }
     install(false);
 }
 
