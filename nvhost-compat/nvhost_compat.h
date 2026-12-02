@@ -12,6 +12,7 @@ int nvmap_init(void);
 void nvmap_exit(void);
 struct file *nvmap_fget(int fd);
 struct host1x_bo *nvmap_bo_get(struct file *nvmap, u32 id, size_t *size);
+void nvmap_check_user(struct host1x_bo *bo, const char *engine);
 int nvhost_ctrl_init(void);
 void nvhost_ctrl_exit(void);
 int nvhost_channel_init(void);

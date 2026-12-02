@@ -465,6 +465,10 @@ static int nvhost_channel_flush(struct nvhost_channel_ctx *ctx,
 		out->flags = HOST1X_RELOC_READ | HOST1X_RELOC_WRITE;
 	}
 
+	/* EXPERIMENT: overrun detection */
+	for (i = 0; i < hdr->num_relocs; i++)
+		nvmap_check_user(job->relocs[i].target.bo, dev->misc.name);
+
 	err = host1x_job_pin(job, dev->client->dev);
 	if (err)
 		goto put_refs;

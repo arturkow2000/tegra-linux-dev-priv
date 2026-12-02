@@ -30,6 +30,7 @@
 #include <linux/overflow.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/xarray.h>
 
@@ -57,7 +58,64 @@ struct nvmap_handle {
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
 	struct iosys_map vmap;
+
+	/* EXPERIMENT: overrun detection, see nvmap_check_user() */
+	char last_user[48];
+	bool overrun_seen;
 };
+
+/*
+ * EXPERIMENT: every allocation is followed by this much padding, filled with
+ * NVMAP_PAD_BYTE and checked when the handle is released, to catch engines
+ * writing past the end of their buffers.
+ */
+#define NVMAP_PAD_BYTE	0xa5
+
+static size_t nvmap_pad(size_t size)
+{
+	return size + SZ_1M;
+}
+
+/*
+ * EXPERIMENT: called for each buffer a job references, before submitting it.
+ * Checks the start of the padding, which overruns write first, and logs the
+ * previous job's submitter, the likely writer, the first time it's dirty.
+ */
+void nvmap_check_user(struct host1x_bo *bo, const char *engine)
+{
+	struct nvmap_handle *h = container_of(bo, struct nvmap_handle, bo);
+	u8 *pad;
+
+	if (h->import || !h->vaddr)
+		return;
+
+	pad = (u8 *)h->vaddr + h->size;
+	if (!h->overrun_seen && memchr_inv(pad, NVMAP_PAD_BYTE, SZ_4K)) {
+		h->overrun_seen = true;
+		pr_warn("nvmap: handle %u (%zu bytes) overrun, found by %s %s, previous job by %s\n",
+			h->id, h->size, current->comm, engine,
+			h->last_user[0] ? h->last_user : "nobody");
+	}
+	snprintf(h->last_user, sizeof(h->last_user), "%s %s", current->comm,
+		 engine);
+}
+
+static void nvmap_check_pad(struct nvmap_handle *h)
+{
+	u8 *pad = (u8 *)h->vaddr + h->size;
+	size_t len = nvmap_pad(h->size);
+	u8 *first = memchr_inv(pad, NVMAP_PAD_BYTE, len);
+	size_t last;
+
+	if (!first)
+		return;
+
+	for (last = len; last > 0 && pad[last - 1] == NVMAP_PAD_BYTE; last--)
+		;
+
+	pr_warn("nvmap: handle %u (%zu bytes, requested %u, heap %#x) overrun: bytes %#zx..%#zx past its end written\n",
+		h->id, h->size, h->orig_size, h->heap, (size_t)(first - pad), last);
+}
 
 /* A client's reference to a handle, counting duplicates and pins */
 struct nvmap_ref {
@@ -115,7 +173,9 @@ static void nvmap_handle_release(struct kref *kref)
 		dma_buf_detach(h->import, h->attach);
 		dma_buf_put(h->import);
 	} else if (h->vaddr) {
-		dma_free_wc(nvmap_dev(), h->size, h->vaddr, h->iova);
+		nvmap_check_pad(h);
+		dma_free_wc(nvmap_dev(), h->size + nvmap_pad(h->size), h->vaddr,
+			    h->iova);
 	}
 	kfree(h);
 }
@@ -740,16 +800,18 @@ static int nvmap_ioctl_alloc(struct nvmap_client *c, void __user *uarg)
 	if (h->vaddr)
 		goto out;
 
-	vaddr = dma_alloc_wc(nvmap_dev(), h->size, &iova,
+	vaddr = dma_alloc_wc(nvmap_dev(), h->size + nvmap_pad(h->size), &iova,
 			     GFP_KERNEL | __GFP_NOWARN);
 	if (!vaddr) {
 		err = -ENOMEM;
 		goto out;
 	}
+	memset((u8 *)vaddr + h->size, NVMAP_PAD_BYTE, nvmap_pad(h->size));
 
 	/* CMA aligns to the allocation order, which covers sane alignments */
 	if (iova & (max_t(u32, op.align, PAGE_SIZE) - 1)) {
-		dma_free_wc(nvmap_dev(), h->size, vaddr, iova);
+		dma_free_wc(nvmap_dev(), h->size + nvmap_pad(h->size), vaddr,
+			    iova);
 		err = -ENOMEM;
 		goto out;
 	}
