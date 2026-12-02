@@ -82,6 +82,7 @@ struct nvhost_channel_ctx {
 	struct mutex lock;		/* protects the fields below */
 	struct file *nvmap;		/* /dev/nvmap file of the client */
 	struct nvhost_submit *submit;	/* NULL if none started */
+	struct host1x_hwctx *hwctx;	/* NULL if host1x doesn't switch it */
 };
 
 static const char *nvhost_channel_name(struct file *filp)
@@ -380,6 +381,8 @@ static int nvhost_channel_flush(struct nvhost_channel_ctx *ctx,
 	job->class = dev->client->class;
 	job->serialize = true;
 	job->syncpt_recovery = true;
+	if (ctx->hwctx)
+		job->hwctx = host1x_hwctx_get(ctx->hwctx);
 	job->syncpt = host1x_syncpt_get(sp);	/* dropped with the job */
 	job->syncpt_incrs = hdr->syncpt_incrs;
 	job->timeout = NVHOST_JOB_TIMEOUT;
@@ -659,10 +662,17 @@ static int nvhost_channel_open(struct inode *inode, struct file *filp)
 	if (!ctx)
 		return -ENOMEM;
 
+	/* the engine's state, switched between the files like nvhost did */
+	ctx->hwctx = host1x_hwctx_alloc(dev->client);
+	if (IS_ERR(ctx->hwctx)) {
+		err = PTR_ERR(ctx->hwctx);
+		goto free;
+	}
+
 	/* keep the engine powered while the channel is open, like Tegra DRM */
 	err = pm_runtime_resume_and_get(dev->client->dev);
 	if (err)
-		goto free;
+		goto put_hwctx;
 
 	ctx->dev = dev;
 	mutex_init(&ctx->lock);
@@ -670,6 +680,9 @@ static int nvhost_channel_open(struct inode *inode, struct file *filp)
 
 	return 0;
 
+put_hwctx:
+	if (ctx->hwctx)
+		host1x_hwctx_put(ctx->hwctx);
 free:
 	kfree(ctx);
 	return err;
@@ -683,6 +696,8 @@ static int nvhost_channel_release(struct inode *inode, struct file *filp)
 	if (ctx->nvmap)
 		fput(ctx->nvmap);
 	pm_runtime_put(ctx->dev->client->dev);
+	if (ctx->hwctx)
+		host1x_hwctx_put(ctx->hwctx);
 	mutex_destroy(&ctx->lock);
 	kfree(ctx);
 
